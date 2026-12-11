@@ -17,7 +17,7 @@ scaffoldVersion: "2.0.0"
 | **board** | A GitHub Project (v2) the pipeline reads; its Status field is the pipeline's state |
 | **item** | A card on the board; its content is an issue (pull requests are reached through the issue) |
 | **status** | The value of the board's Status field for an item (Todo, Ready, In Progress, In review, Done…) |
-| **stage** | A step of the pipeline bound to a status: refine, implement, review, address-feedback, merge, document |
+| **stage** | A step of the pipeline bound to a status: refine, implement, review, address-feedback, verify, merge, document |
 | **tick** | One pass of the reconciliation loop over the board |
 | **run** | One execution of a stage on one item, with its own id and worktree |
 | **claim** | Taking an item for a run: writing the marker and moving the status |
@@ -32,6 +32,7 @@ scaffoldVersion: "2.0.0"
 | **guard rail** | A rule the core enforces on every run, whatever the provider (path denylist, limits, triage) |
 | **merge policy** | The deterministic conditions under which the opt-in merge stage enables auto-merge |
 | **verdict** | The review stage's outcome (`approve`, `changes`), recorded in its marker |
+| **verify** | The opt-in stage that runs the config's commands against the approved head in a sandbox; its result (`passed`, `failed`) is the exit code of `run`, recorded in a `boardwright:verify` comment on the pull request |
 | **runner** | The CLI/daemon runtime on a machine |
 | **gate** | The target repository's own quality checks, run by the agent before pushing |
 

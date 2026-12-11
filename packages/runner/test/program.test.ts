@@ -141,6 +141,7 @@ function environment(
     connectAgents: () => ({
       workspaces: world.workspaces,
       agent: world.agent,
+      shell: world.shell,
     }),
     connect: (
       _config,
@@ -202,6 +203,50 @@ describe('boardwright doctor', () => {
     )).toBe(EXIT.ok);
 
     expect(off.out.join('\n')).not.toContain('agent sandbox');
+  });
+
+  it('fails when the verify stage\'s sandbox lacks a tool, and checks nothing without a verify stage', async () => {
+    const world = scenario();
+    const env = environment(world);
+
+    env.files.set(
+      'pipeline.config.yml',
+      `${CONFIG}  - id: verify\n    run: make e2e\n`,
+    );
+
+    world.shell.missing = ['ripgrep (rg) not found'];
+
+    expect(await runProgram(
+      ['doctor'],
+      env,
+    )).toBe(EXIT.failed);
+
+    expect(env.out.join('\n')).toContain('FAIL  verify sandbox: The verify stage cannot run its commands: ripgrep (rg) not found.');
+
+    world.shell.missing = [];
+
+    const ready = environment(world);
+
+    ready.files.set(
+      'pipeline.config.yml',
+      `${CONFIG}  - id: verify\n    run: make e2e\n`,
+    );
+
+    expect(await runProgram(
+      ['doctor'],
+      ready,
+    )).toBe(EXIT.ok);
+
+    expect(ready.out.join('\n')).toContain('ok    verify sandbox: The sandbox runtime and its tools are available.');
+
+    const without = environment(world);
+
+    await runProgram(
+      ['doctor'],
+      without,
+    );
+
+    expect(without.out.join('\n')).not.toContain('verify sandbox');
   });
 
   it('checks the GitHub App\'s installation when one is configured', async () => {
@@ -398,7 +443,7 @@ describe('boardwright once --dry-run', () => {
       env,
     );
 
-    expect(env.out.join('\n')).toContain('implement  acme/app#7  skip (not-triggered)');
+    expect(env.out.join('\n')).toContain('Waiting for the trigger label: 1 item.');
   });
 
   it('says so when nothing is in a starting Status', async () => {
@@ -984,5 +1029,130 @@ describe('boardwright run', () => {
     )).toBe(EXIT.usage);
 
     expect(env.err[0]).toContain('--interval needs a whole number of seconds');
+  });
+});
+
+describe('boardwright serve', () => {
+  it('serves the page and the status of the board on 127.0.0.1 until shutdown', async () => {
+    const env = environment();
+    const stop = new AbortController();
+    let announce: ((url: string) => void) | undefined;
+
+    const announced = new Promise<string>((resolve) => {
+      announce = resolve;
+    });
+
+    const exit = runProgram(
+      [
+        'serve',
+        '--port',
+        '0',
+      ],
+      {
+        ...env,
+        shutdownSignal: () => stop.signal,
+        stdout: (text) => {
+          env.out.push(text);
+          announce?.(/http:\/\/\S+\//u.exec(text)?.[0] ?? '');
+        },
+      },
+    );
+
+    const url = await announced;
+
+    expect(url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/$/u);
+    expect(await (await fetch(url)).text()).toContain('<title>boardwright</title>');
+
+    const status = await (await fetch(new URL(
+      'api/status',
+      url,
+    ))).json() as {
+      boardTitle: string;
+      items: { title: string }[];
+    };
+
+    expect(status.boardTitle).toBe('Roadmap');
+    expect(status.items.map((item) => item.title)).toEqual(['Add the feature']);
+
+    const viaLocalhost = await fetch(url.replace(
+      '127.0.0.1',
+      'localhost',
+    )).catch(() => undefined);
+
+    // localhost may resolve to ::1, where nothing listens; when it reaches the server, it is allowed.
+    expect([
+      undefined,
+      200,
+    ]).toContain(viaLocalhost?.status);
+
+    stop.abort();
+
+    expect(await exit).toBe(EXIT.ok);
+    expect(env.tokens).toEqual(['secret']);
+  });
+
+  it.each([
+    ['-1'],
+    ['65536'],
+    ['http'],
+  ])('rejects --port %s', async (port) => {
+    const env = environment();
+
+    expect(await runProgram(
+      [
+        'serve',
+        '--port',
+        port,
+      ],
+      env,
+    )).toBe(EXIT.usage);
+
+    expect(env.err[0]).toContain('--port needs a whole number from 0 to 65535.');
+  });
+
+  it('exits with a usage error when the port is taken', async () => {
+    const env = environment();
+    const stop = new AbortController();
+    let announce: ((url: string) => void) | undefined;
+
+    const announced = new Promise<string>((resolve) => {
+      announce = resolve;
+    });
+
+    const first = runProgram(
+      [
+        'serve',
+        '--port',
+        '0',
+      ],
+      {
+        ...env,
+        shutdownSignal: () => stop.signal,
+        stdout: (text) => {
+          announce?.(/:(\d+)\//u.exec(text)?.[1] ?? '');
+        },
+      },
+    );
+
+    const port = await announced;
+    const second = environment();
+
+    expect(await runProgram(
+      [
+        'serve',
+        '--port',
+        port,
+      ],
+      second,
+    )).toBe(EXIT.usage);
+
+    expect(second.err[0]).toContain(`Cannot serve on port ${port}:`);
+
+    stop.abort();
+    await first;
+  });
+
+  it('lists serve in the usage', () => {
+    expect(USAGE).toContain('serve             Serve a read-only monitoring screen');
   });
 });

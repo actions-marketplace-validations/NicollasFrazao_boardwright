@@ -42,8 +42,12 @@ export function formatTick(
   isDryRun: boolean,
 ): string {
   const footer = isDryRun ? 'Dry run: nothing was written.' : 'Done.';
-  const shown = report.entries.filter((entry) => !isOutsideAllowlist(entry));
-  const outside = describeOutsideAllowlist(report.entries);
+  const shown = report.entries.filter((entry) => summaryOf(entry) === undefined);
+
+  const summaries = [
+    ...describeSummaries(report.entries),
+    ...report.pausedUntil === undefined ? [] : [`The agent's provider is paused for a usage limit until ${report.pausedUntil.toISOString()}: no agent session starts before then.`],
+  ];
 
   if (
     shown.length === 0
@@ -51,7 +55,7 @@ export function formatTick(
   ) {
     return [
       'Nothing to do: no item is in a Status a stage starts from.',
-      ...outside,
+      ...summaries,
       '',
       footer,
     ].join('\n');
@@ -64,7 +68,7 @@ export function formatTick(
 
       return entry.result === undefined ? plan : `${plan} → ${describeResult(entry.result)}`;
     }),
-    ...outside,
+    ...summaries,
   ];
 
   lines.push(
@@ -75,22 +79,42 @@ export function formatTick(
   return lines.join('\n');
 }
 
-/** An item of a repository the config does not list: on a shared board, most of them. */
-function isOutsideAllowlist(entry: TickEntry): boolean {
-  return entry.action.kind === 'skip' && entry.action.reason === 'repository-not-allowed';
+/**
+ * The skips that are summed up in one line instead of listed: on a shared board most items belong to
+ * repositories the config does not list, and most of the others wait for a person to add the label.
+ */
+const SUMMARIES = {
+  'repository-not-allowed': (
+    count: number,
+    noun: string,
+  ) => `Left alone: ${count} ${noun} of repositories outside the allowlist.`,
+  'not-triggered': (
+    count: number,
+    noun: string,
+  ) => `Waiting for the trigger label: ${count} ${noun}.`,
+} as const;
+
+type SummarizedReason = keyof typeof SUMMARIES;
+
+/** The summary an entry belongs to, or `undefined` when it gets a line of its own. */
+function summaryOf(entry: TickEntry): SummarizedReason | undefined {
+  return entry.action.kind === 'skip' && entry.action.reason in SUMMARIES ? entry.action.reason as SummarizedReason : undefined;
 }
 
-/** One line for the items outside the allowlist, each counted once whatever the stages; none when there are none. */
-function describeOutsideAllowlist(entries: readonly TickEntry[]): string[] {
-  const items = new Set(entries.filter(isOutsideAllowlist).map((entry) => `${entry.issue.repository}#${entry.issue.number}`));
+/** One line per summary that has items, each item counted once whatever the stages, in a fixed order. */
+function describeSummaries(entries: readonly TickEntry[]): string[] {
+  return (Object.keys(SUMMARIES) as SummarizedReason[]).flatMap((reason) => {
+    const items = new Set(entries.filter((entry) => summaryOf(entry) === reason).map((entry) => `${entry.issue.repository}#${entry.issue.number}`));
 
-  if (items.size === 0) {
-    return [];
-  }
+    if (items.size === 0) {
+      return [];
+    }
 
-  const noun = items.size === 1 ? 'item' : 'items';
-
-  return [`Left alone: ${items.size} ${noun} of repositories outside the allowlist.`];
+    return [SUMMARIES[reason](
+      items.size,
+      items.size === 1 ? 'item' : 'items',
+    )];
+  });
 }
 
 function describeAction(action: PlannedAction): string {

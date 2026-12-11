@@ -21,7 +21,7 @@ const EXAMPLES = join(
 const files = (await readdir(EXAMPLES)).filter((name) => name.endsWith('.config.yml'));
 
 describe('the example configs', () => {
-  it('are the three the README links', () => {
+  it('are the four the README links', () => {
     expect(files.toSorted((
       left,
       right,
@@ -29,6 +29,7 @@ describe('the example configs', () => {
       'agentic-merge.config.yml',
       'full-pipeline.config.yml',
       'minimal.config.yml',
+      'verify.config.yml',
     ]);
   });
 

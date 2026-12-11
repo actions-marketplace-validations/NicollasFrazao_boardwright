@@ -10,6 +10,11 @@ import type {
   RepoHostPort,
 } from './ports.ts';
 import { buildPlanPrompt } from './prompt.ts';
+import {
+  openSubIssues,
+  splitOf,
+  splitSection,
+} from './split-issue.ts';
 
 /** The hidden marker that starts a plan comment; deleting the comment asks for a new plan. */
 export const PLAN_MARKER = '<!-- boardwright:plan v=1 -->';
@@ -26,7 +31,8 @@ export async function hasPlan(
 
 /**
  * Runs the refine stage: an agent reads the repository and the issue and writes a plan, which the
- * pipeline posts as a comment on the issue.
+ * pipeline posts as a comment on the issue. When the plan splits the issue, the pipeline opens the
+ * sub-issues first and lists them at the end of the plan; the implement stage then leaves the issue alone.
  *
  * @remarks
  * The plan is a comment, not a file: the portfolio repositories ignore `.context/plans/` as dotcontext's
@@ -86,14 +92,27 @@ export async function runRefineStage(
       );
     }
 
+    const subIssues = await openSubIssues(
+      dependencies.repoHost,
+      run.issue,
+      splitOf(result.split),
+    );
+
+    const section = subIssues.length === 0 ? '' : `\n\n${splitSection(
+      run.issue,
+      subIssues,
+    )}`;
+
     await dependencies.repoHost.addComment(
       run.issue.ref,
-      `${PLAN_MARKER}\n**boardwright plan** for #${run.issue.ref.number}\n\n${plan}`,
+      `${PLAN_MARKER}\n**boardwright plan** for #${run.issue.ref.number}\n\n${plan}${section}`,
     );
+
+    const numbers = subIssues.map((subIssue) => '#' + String(subIssue.ref.number)).join(', ');
 
     return outcome(
       'succeeded',
-      'Posted the plan on the issue.',
+      subIssues.length === 0 ? 'Posted the plan on the issue.' : `Posted the plan and split the issue into ${numbers}.`,
     );
   } finally {
     await dependencies.workspaces.dispose(workspace);

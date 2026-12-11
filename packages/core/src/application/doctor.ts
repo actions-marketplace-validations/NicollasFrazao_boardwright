@@ -1,6 +1,8 @@
-import type {
-  PipelineConfig,
-  StageConfig,
+import {
+  runsAnAgent,
+  type PipelineConfig,
+  type AgentStageConfig,
+  type StageConfig,
 } from './config.ts';
 import type {
   AppInstallation,
@@ -51,6 +53,9 @@ const APP_RECOMMENDED_PERMISSIONS: Readonly<Record<string, string>> = {
   checks: 'read',
 };
 
+/** What the App needs besides, with a verify stage: the `boardwright/verify` commit status. */
+const APP_VERIFY_PERMISSIONS: Readonly<Record<string, string>> = { statuses: 'write' };
+
 const PERMISSION_RANK: Readonly<Record<string, number>> = {
   read: 1,
   write: 2,
@@ -67,6 +72,7 @@ export async function diagnose(dependencies: DoctorDependencies): Promise<Doctor
   const checks: DoctorCheck[] = [];
 
   checks.push(...await checkBoard(dependencies));
+  checks.push(...checkBlockedInPlace(dependencies.config.stages));
 
   for (const repository of dependencies.config.repositories) {
     checks.push(...await checkRepository(
@@ -78,6 +84,7 @@ export async function diagnose(dependencies: DoctorDependencies): Promise<Doctor
       checks.push(await checkApp(
         dependencies.app,
         repository,
+        recommendedPermissions(dependencies.config),
       ));
     }
   }
@@ -95,6 +102,7 @@ export async function diagnose(dependencies: DoctorDependencies): Promise<Doctor
 async function checkApp(
   app: AppInstallationsPort,
   repository: string,
+  recommendedLevels: Readonly<Record<string, string>>,
 ): Promise<DoctorCheck> {
   const subject = `${repository} GitHub App`;
 
@@ -124,13 +132,15 @@ async function checkApp(
 
     const recommended = missingPermissions(
       installation,
-      APP_RECOMMENDED_PERMISSIONS,
+      recommendedLevels,
     );
+
+    const forStatus = recommended.includes('statuses: write') ? 'the verify stage\'s commit status (ADR 0006) and ' : '';
 
     return recommended.length > 0 ? check(
       subject,
       'warn',
-      `The App lacks ${recommended.join(', ')}; add them for the pipeline's comments as the App (ADR 0005).`,
+      `The App lacks ${recommended.join(', ')}; add them for ${forStatus}the pipeline's comments as the App (ADR 0005).`,
     ) : check(
       subject,
       'ok',
@@ -143,6 +153,14 @@ async function checkApp(
       messageOf(error),
     );
   }
+}
+
+/** The permissions the App should have for the config: `statuses: write` too when a verify stage runs. */
+function recommendedPermissions(config: PipelineConfig): Readonly<Record<string, string>> {
+  return config.stages.some((stage) => stage.id === 'verify') ? {
+    ...APP_RECOMMENDED_PERMISSIONS,
+    ...APP_VERIFY_PERMISSIONS,
+  } : APP_RECOMMENDED_PERMISSIONS;
 }
 
 /** The permissions below the wanted level, as `name: level`. */
@@ -303,14 +321,10 @@ async function checkMergeLabels(
   return checks;
 }
 
-function runsAnAgent(stage: StageConfig): boolean {
-  return stage.id !== 'merge' || stage.mode === 'agent';
-}
-
 async function checkContext(
   dependencies: DoctorDependencies,
   repository: string,
-  stage: StageConfig,
+  stage: AgentStageConfig,
 ): Promise<DoctorCheck[]> {
   const subject = `${repository} ${stage.id}`;
 
@@ -354,6 +368,28 @@ async function checkContext(
   return checks;
 }
 
+/**
+ * A stage whose `blocked` Status is the one it starts from leaves a blocked card where it was; say how a
+ * person lets it try again, since moving the card is not possible.
+ */
+function checkBlockedInPlace(stages: readonly StageConfig[]): DoctorCheck[] {
+  return stages.flatMap((stage) => {
+    if (
+      (stage.id !== 'refine'
+      && stage.id !== 'implement')
+      || stage.blocked.status !== stage.when.status
+    ) {
+      return [];
+    }
+
+    return [check(
+      `stage ${stage.id}`,
+      'warn',
+      `blocked.status is "${stage.blocked.status}", the Status the stage starts from: a blocked or denied run waits there until a person adds the trigger label again.`,
+    )];
+  });
+}
+
 function requiredStatuses(stages: readonly StageConfig[]): string[] {
   const statuses = stages.flatMap((stage) => statusesOf(stage));
 
@@ -371,6 +407,7 @@ function statusesOf(stage: StageConfig): string[] {
         stage.blocked.status,
       ];
     case 'refine':
+    case 'conclude':
       return [
         stage.when.status,
         stage.done.status,
@@ -378,6 +415,7 @@ function statusesOf(stage: StageConfig): string[] {
       ];
     case 'review':
     case 'address-feedback':
+    case 'verify':
     case 'merge':
       return [stage.when.status];
   }

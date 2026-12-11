@@ -6,6 +6,11 @@ export {
   type RepositoryPermission,
 } from './domain/guard-rails.ts';
 export {
+  CREDENTIAL_ENV_VARS,
+  CREDENTIAL_PATHS,
+  DANGEROUS_SOCKET_PATHS,
+} from './domain/credentials.ts';
+export {
   formatIssueRef,
   PREVC_PHASES,
   type IssueComment,
@@ -23,6 +28,7 @@ export {
 } from './domain/run-decision.ts';
 export {
   formatMarker,
+  markersOfRound,
   parseMarker,
   readMarkers,
   type RecordedMarker,
@@ -36,6 +42,7 @@ export {
   pipelineConfigSchema,
   stageLimits,
   type PipelineConfig,
+  type AgentStageConfig,
   type StageConfig,
   type StageLimits,
 } from './application/config.ts';
@@ -73,6 +80,7 @@ export {
   type ParentToStart,
 } from './domain/board-hygiene.ts';
 export {
+  DEFAULT_PAUSE_MS,
   tick,
   type ExecutionResult,
   type PlannedAction,
@@ -82,6 +90,17 @@ export {
   type TickOptions,
   type TickReport,
 } from './application/tick.ts';
+export {
+  pipelineStatus,
+  type InFlightRun,
+  type NeedsPerson,
+  type PipelineStatus,
+  type PipelineStatusDependencies,
+  type PipelineStatusOptions,
+  type RunRecord,
+  type RunTotals,
+  type StatusItem,
+} from './application/pipeline-status.ts';
 export {
   diagnose,
   type CheckStatus,
@@ -100,6 +119,19 @@ export {
   type ReviewRun,
 } from './application/review-stage.ts';
 export {
+  buildVerifyScript,
+  runVerifyStage,
+  type VerifyRun,
+  type VerifyStageConfig,
+  type VerifyStageDependencies,
+} from './application/verify-stage.ts';
+export {
+  formatVerifyMarker,
+  parseVerifyMarker,
+  type VerifyMarker,
+  type VerifyResult,
+} from './domain/verify-marker.ts';
+export {
   handlerFor,
   type StageHandler,
   type StagePrecondition,
@@ -108,6 +140,14 @@ export {
   hasFeedback,
   runFeedbackStage,
 } from './application/feedback-stage.ts';
+export {
+  concludeMarker,
+  concludePrecondition,
+  runConcludeStage,
+  subIssueSet,
+  tickTaskList,
+  type ConcludePrecondition,
+} from './application/conclude-stage.ts';
 export {
   hasPlan,
   PLAN_MARKER,

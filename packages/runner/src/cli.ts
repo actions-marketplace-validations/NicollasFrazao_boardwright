@@ -12,6 +12,7 @@ import {
 } from 'node:path';
 import { ClaudeAgentProvider } from '@boardwright/agent-claude';
 import { GitWorkspaces } from '@boardwright/git';
+import { SandboxedShell } from '@boardwright/shell';
 import {
   appMerger,
   createGitHubClient,
@@ -203,7 +204,14 @@ process.exitCode = await runProgram(
         token,
         author: config.git.author,
       }),
-      agent: new ClaudeAgentProvider({ sandbox: config.provider.sandbox }),
+      agent: new ClaudeAgentProvider({
+        sandbox: config.provider.sandbox,
+        diagnostics: (message) => process.stderr.write(`${message}\n`),
+      }),
+      shell: new SandboxedShell({
+        sandbox: config.provider.sandbox,
+        environment: process.env,
+      }),
     }),
   },
 );

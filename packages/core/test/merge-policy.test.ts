@@ -15,6 +15,7 @@ import {
 
 const POLICY: MergePolicy = {
   requireAgentApproval: true,
+  requireVerify: false,
   maxChangedLines: 400,
   deniedPaths: DEFAULT_MERGE_DENIED_PATHS,
   optInLabel: 'boardwright:merge',
@@ -33,6 +34,7 @@ const PASSING: MergeFacts = {
   mergeability: 'mergeable',
   unresolvedThreads: 0,
   agentVerdict: 'approve',
+  verifyResult: undefined,
   changedLines: 120,
   changedPaths: ['src/feature.ts'],
   isAutoMergeEnabled: false,
@@ -208,6 +210,58 @@ describe('evaluateMergePolicy', () => {
         },
       ],
     });
+  });
+
+  it('waits for verify on the head and blocks on its failure only when verify is required', () => {
+    const required = {
+      ...POLICY,
+      requireVerify: true,
+    };
+
+    expect(evaluateMergePolicy(
+      PASSING,
+      required,
+    )).toEqual({
+      decision: 'waiting',
+      failures: [
+        {
+          code: 'verify-missing',
+          detail: 'The verify stage has not run on the head commit yet.',
+        },
+      ],
+    });
+
+    expect(evaluateMergePolicy(
+      {
+        ...PASSING,
+        verifyResult: 'failed',
+      },
+      required,
+    )).toEqual({
+      decision: 'blocked',
+      failures: [
+        {
+          code: 'verify-failed',
+          detail: 'The verify stage failed on the head commit.',
+        },
+      ],
+    });
+
+    expect(evaluateMergePolicy(
+      {
+        ...PASSING,
+        verifyResult: 'passed',
+      },
+      required,
+    ).decision).toBe('pass');
+
+    expect(evaluateMergePolicy(
+      {
+        ...PASSING,
+        verifyResult: 'failed',
+      },
+      POLICY,
+    ).decision).toBe('pass');
   });
 
   it('ignores the review when approval is not required', () => {

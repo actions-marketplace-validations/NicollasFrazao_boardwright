@@ -5,7 +5,7 @@ agent role — refine, implement, review, address feedback, and optionally merge
 boardwright moves cards through that flow the way a person would: on a branch, through a pull request,
 under your rulesets and required checks.
 
-> **Status: v0.1.8, early.** The refine, implement, review and address-feedback stages have run end to
+> **Status: v0.1.25, early.** The refine, implement, review and address-feedback stages have run end to
 > end with a real agent on the local runner: [#49](https://github.com/NicollasFrazao/boardwright/issues/49)
 > went from a plan to [#52](https://github.com/NicollasFrazao/boardwright/pull/52), reviewed, fixed and
 > approved. The Action and the merge stage have not yet run with a real agent. The roadmap is
@@ -33,16 +33,30 @@ access to the repository) and moving its card to the Status a stage starts from.
 
 | Stage | Starts from | While it runs | When it succeeds | When the agent needs a person | What the agent does |
 | --- | --- | --- | --- | --- | --- |
-| `refine` (optional) | Refine | — | Ready | Todo | Reads the code and posts a plan on the issue; changes nothing |
-| `implement` | Ready | In Progress | In review | Todo | Works on its own branch and opens a pull request that closes the issue, assigned to the issue's assignees |
+| `refine` (optional) | Refine | — | Ready | Todo | Reads the code and posts a plan on the issue; changes nothing. A plan that splits the issue makes the pipeline open the sub-issues instead |
+| `implement` | Ready | In Progress | In review | Todo | Works on its own branch and opens a pull request that closes the issue, assigned to the issue's assignees. Skips an issue with sub-issues (`has-sub-issues`): they deliver it |
+| `conclude` (optional) | In Progress | — | Done | In review | Once every sub-issue of an umbrella issue is closed and one carries the trigger label, checks each criterion of the umbrella against the default branch. Closes it only when all are met; otherwise posts the gaps and suggested follow-ups, and opens nothing ([ADR 0009](.context/docs/adr/0009-conclude-checks-an-umbrella-before-closing-it.md)) |
 | `review` | In review | — | — | — | Reviews each new head of the pull request; comments only, unless `approve` is on |
-| `address-feedback` | In review | — | — | — | Pushes fixes for unresolved review threads and failing checks, then the pipeline resolves the threads it addressed |
+| `address-feedback` | In review | — | — | — | Pushes fixes for unresolved review threads, failing checks, the pipeline's change request on the head and conflicts with the base (merged in, never rebased), then the pipeline resolves the threads it addressed |
 | `merge` (opt-in) | In review | — | — | — | No agent by default: a deterministic policy merges through native auto-merge |
 
 The card reaches Done the way it does today: your board's automation moves it when the pull request is
 merged. A failed run is retried on a later tick, up to `maxAttempts`; then the pipeline gives up and
-comments on the issue (and, for `refine` and `implement`, moves the card to Todo). Deleting that comment
-lets it try again.
+comments on the issue (and moves the card to Todo for `refine` and `implement`, to In review for
+`conclude`). Deleting that comment
+lets it try again. `review` counts its attempts per head of the pull request, so a new push is
+reviewed from attempt 1 even after it gave up on the last head.
+
+When refine finds an issue too large for one pull request, its plan says how to split it, and the pipeline
+opens the sub-issues in order: each one is assigned like the issue, linked as its sub-issue, says which
+sub-issue blocks it, and is left without the trigger label, because releasing work stays a person's
+decision. The plan comment lists them. The issue itself is never implemented as a whole: implement skips any
+issue with sub-issues, whoever created them.
+
+When the agent's provider refuses a session for a usage limit (for example, the subscription's 5-hour
+limit), the run is paused, not failed: it does not count as an attempt, no other agent session starts
+until the reset time the provider gave, in the session or in the text of its refusal (15 minutes when
+it gave none), and the same attempt starts again after it. Stages without an agent go on.
 
 Each run leaves a hidden marker comment on the issue. Markers make every action safe to repeat: a tick
 that is interrupted, or two runners on the same board, never run the same attempt twice.
@@ -59,7 +73,26 @@ boardwright doctor                     # checks the config against the board; ch
 boardwright once --dry-run             # prints what one tick would do; changes nothing
 boardwright once                       # runs the due stages: needs ANTHROPIC_API_KEY (or another documented method)
 boardwright run                        # keeps ticking until Ctrl+C
+boardwright serve                      # a read-only monitoring screen on http://127.0.0.1:4317/
 ```
+
+`boardwright serve` shows, in the browser, what needs you, what is running and what comes next, instead
+of repeating the board's columns:
+- **Figures:** running, needs you, queue, done in the last 7 days, and the success rate.
+- **Repository filter:** chips that filter every section; the choice stays in the address.
+- **Needs you:** each open issue whose last run ended blocked, denied or gave up, and each pull request
+  the merge stage holds for its current head, with the reason and what to do.
+- **Running now:** each run in flight, with the time left before its timeout.
+- **Queue:** the released open issues, furthest along the board first, with their last run and pull
+  request.
+- **Done and activity:** what closed in the last 7 days (collapsed), and the latest 10 runs, with the
+  rest one click away.
+
+On a wide screen, recent activity is a column on the right that stays in view. It works in light and dark,
+and on a phone. It reads
+the same board and run markers as the stages, refreshes every minute, reads GitHub at most once a
+minute however many pages are open, and never writes. It listens on `127.0.0.1` only; `--port <number>`
+picks another port.
 
 Instead of exporting the variables before every run, put them in a file and pass
 `--env-file <path>` to any command, such as `boardwright doctor --env-file .env`. Node's own `.env`
@@ -105,7 +138,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7          # the repository that holds pipeline.config.yml
-      - uses: NicollasFrazao/boardwright@<commit sha of v0.1.8>   # pin by commit, not by tag
+      - uses: NicollasFrazao/boardwright@<commit sha of v0.1.25>   # pin by commit, not by tag
         with:
           github-token: ${{ secrets.BOARDWRIGHT_GITHUB_TOKEN }}
           # merge-token: ${{ secrets.BOARDWRIGHT_MERGE_TOKEN }}  # only with a merge stage
@@ -145,7 +178,7 @@ repositories:                    # required: the only repositories the pipeline 
 trigger:
   label: boardwright:agent       # an issue enters the pipeline only with this label...
   requireTriage: true            # ...added by someone with triage access or more
-concurrency: 1                   # agent runs one tick may start; the rest wait for the next tick
+concurrency: 1                   # agent and verify runs one tick may start, nearest to done first; the rest wait (the merge policy check needs no slot)
 provider:
   name: claude
   # model: claude-opus-5-5       # default: the Agent SDK's own
@@ -168,7 +201,7 @@ guardRails:
     - '**/*.key'
   maxTurns: 80                   # per run
   timeoutMinutes: 60             # per run
-  maxAttempts: 3                 # per stage and issue, before the pipeline gives up
+  maxAttempts: 3                 # per stage and issue (review: per head), before the pipeline gives up
 board:                           # board hygiene, before the stages; every part off by default
   addNewIssues: false            # add the open issues created in the last newIssueWindowDays
   newIssueWindowDays: 2
@@ -194,14 +227,15 @@ by `once --dry-run`. No agent is involved, and each part is safe to repeat:
   the other items of the same repository, the first by name on a tie. An item whose repository has no
   valued item is left alone, and so is any field that already has a value.
 - **`followSubIssues`** moves a parent issue whose Status is empty or `notStarted` to `status` once one of
-  its sub-issues is `started`, so an umbrella card follows its children.
+  its sub-issues is `started`, so an umbrella card follows its children. With a `conclude` stage, a parent
+  it parked in its `blocked` Status (an umbrella with gaps) moves back the same way.
 
 Moving a labelled issue to Ready stays with a person: releasing work to an agent is a decision, not
 hygiene.
 
 ### Stages
 
-Every stage takes `maxTurns`, `timeoutMinutes` and `maxAttempts`, overriding the guard rails for that
+Every agent stage takes `maxTurns`, `timeoutMinutes` and `maxAttempts`, overriding the guard rails for that
 stage, and a `context` that chooses the playbook from the repository's
 [dotcontext](https://github.com/vinilana/dotcontext) base: `phase` (PREVC: `P`, `R`, `E`, `V`, `C`),
 `agent` (the playbook) and `agentByLabel` (a playbook per issue label).
@@ -209,19 +243,64 @@ stage, and a `context` that chooses the playbook from the repository's
 | Stage | Statuses (default) | `context` (default) |
 | --- | --- | --- |
 | `refine` | `when: Refine`, `done: Ready`, `blocked: Todo` | `P`, `architect-specialist` |
+| `conclude` | `when: In Progress`, `done: Done`, `blocked: In review` | `V`, `code-reviewer` |
 | `implement` | `when: Ready`, `claim: In Progress`, `done: In review`, `blocked: Todo` | `E`, `feature-developer`, `bug: bug-fixer` |
 | `review` | `when: In review` | `R`, `code-reviewer` |
 | `address-feedback` | `when: In review` | `E`, `feature-developer`, `bug: bug-fixer` |
+| `verify` | `when: In review` | none: it runs commands, not an agent |
 | `merge` | `when: In review` | `V`, `security-auditor` (the gatekeeper of `mode: agent`) |
 
 A status is written as `when: { status: Ready }`. The Status options must already exist on the board:
 boardwright never creates them, and `doctor` lists the ones that are missing.
+
+A board without a column for blocked cards can set `blocked` to the stage's own `when` Status. A blocked or
+denied run then leaves the card where it is, and the stage waits for a person instead of trying again: once
+they have answered, they remove the trigger label and add it again. `doctor` warns about this setup so the
+signal is not forgotten.
 
 The `review` stage only comments by default. With `approve: true` it submits its verdict as an approval or
 a change request, so a ruleset that requires approving reviews can pass without a person. That needs a
 GitHub App (`BOARDWRIGHT_APP_ID` and its key, [ADR 0005](.context/docs/adr/0005-github-app-as-the-pipeline-identity.md)):
 the App submits the reviews, because GitHub does not let the author of a pull request approve it. An
 agent's approval then stands in for a person's review, so turning it on is a trust decision.
+
+### The verify stage
+
+Off unless the config lists it. When the pipeline's review approved the head of a pull request, it checks
+that head out on the runner's machine, starts the application, runs a check against it and posts the result
+on the pull request: the exit code of `run`, with the end of the output. `prepare` installs first with the
+allowed hosts; `start`, `run` and `stop` then reach only the local machine, so the result depends on
+nothing outside it ([ADR 0007](.context/docs/adr/0007-verify-checks-offline-after-a-prepare-phase.md)). A head is verified once; a failure
+goes back to the agent as feedback, and `require.verify` on the merge stage holds the merge until the head
+passes. The commands come only from the config, and run in Anthropic's sandbox runtime: the credential
+files and variables are out of reach, only the checkout is writable, and the network is
+`provider.sandbox.allowedDomains` for `prepare` and the local machine for the rest, so Docker is not available to them
+([ADR 0006](.context/docs/adr/0006-verify-stage-runs-commands-in-a-sandbox.md)). It runs on the local
+runner, which needs bubblewrap, socat and ripgrep on Linux; `doctor` says what is missing.
+
+```yaml
+  - id: verify
+    prepare: composer install && npm ci   # optional: runs first, with provider.sandbox.allowedDomains
+    start: php artisan serve --port=8000   # optional: runs in the background while `run` runs
+    waitForPort: 8000                      # optional: wait until the application accepts connections
+    readyTimeoutSeconds: 120
+    run: make e2e                          # the check: exit 0 passes, anything else fails
+    stop: php artisan cache:clear          # optional: runs after `run`, whatever happened
+    passEnvironment: [DB_SOCKET]           # variables of the runner the commands see; never a credential
+    allowNetwork: false                    # start, run and stop reach only the local machine
+    timeoutMinutes: 20
+  - id: merge
+    require:
+      verify: true                         # merge only a head that passed verify
+```
+
+The check decides alone, so make it repeatable: install from the lockfile in `prepare`, build the database
+and the data it needs from scratch, and depend on no outside service.
+
+The result also shows among the pull request's checks as the `boardwright/verify` commit status, set as
+the pipeline's identity (the App needs `statuses: write`; `doctor` warns when it is missing). To make it
+a required check, add `boardwright/verify` to the "Require status checks to pass" rule of the branch's
+ruleset; the merge stage itself goes by `require.verify` either way.
 
 ### The merge stage
 
@@ -257,6 +336,8 @@ are set.
   address feedback over two repositories; a person merges.
 - [`examples/agentic-merge.config.yml`](examples/agentic-merge.config.yml) — implement, review, address
   feedback and the merge stage with a gatekeeper; the review approves as the pipeline's GitHub App.
+- [`examples/verify.config.yml`](examples/verify.config.yml) — the verify stage starting a Laravel
+  application and running its smoke tests, with the merge waiting for a pass.
 
 ## Safety model
 
@@ -273,6 +354,14 @@ An agent can do no more than its stage allows:
 - **How long it can run:** turn, time and attempt limits per stage.
 - **What it can merge:** nothing, unless the merge stage is configured; then only what the deterministic
   policy allows, through the ruleset.
+
+The verify stage runs the pull request's code only through the config's commands, in a sandbox without
+the credentials, with writes limited to the checkout and the network to the allowed hosts and the local
+machine.
+
+The monitoring screen (`serve`) only reads: it listens on `127.0.0.1`, answers only `GET` for its own
+address (so a web page that rebinds its domain to your machine cannot read it), and never puts a token
+in a response.
 
 The issue text is untrusted input to a model: these controls limit what it can cause. The threat model
 is in [`.context/docs/security.md`](.context/docs/security.md).

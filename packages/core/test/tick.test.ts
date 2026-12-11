@@ -97,6 +97,31 @@ describe('tick: who may start an agent', () => {
     });
   });
 
+  it('never implements an issue with sub-issues: they deliver it, one pull request each', async () => {
+    const world = scenario();
+
+    const child = await world.repoHost.createIssue({
+      repository: ISSUE.repository,
+      title: 'Part 1',
+      body: 'Part of #7.',
+      assignees: [],
+    });
+
+    await world.repoHost.addSubIssue(
+      ISSUE,
+      child,
+    );
+
+    const report = await tick(world.dependencies);
+
+    expect(report.entries[0]?.action).toEqual({
+      kind: 'skip',
+      reason: 'has-sub-issues',
+    });
+
+    expect(world.agent.requests).toEqual([]);
+  });
+
   it('skips a closed issue', async () => {
     const world = scenario();
 
@@ -137,6 +162,7 @@ describe('tick: who may start an agent', () => {
         {
           login: 'stranger',
           permission,
+          labelledAt: new Date('2026-01-01T00:00:00Z'),
         },
       );
     }
@@ -261,6 +287,7 @@ describe('tick: idempotency and concurrency', () => {
       {
         login: 'maintainer',
         permission: 'write',
+        labelledAt: new Date('2026-01-01T00:00:00Z'),
       },
     );
 
@@ -272,6 +299,81 @@ describe('tick: idempotency and concurrency', () => {
     ]);
 
     expect(world.board.statusOf('item-8')).toBe('Ready');
+  });
+
+  it('gives the slot to the stage nearest to done: a review runs before a new issue is implemented', async () => {
+    const world = scenario(baseConfig({
+      stages: [
+        { id: 'implement' },
+        { id: 'review' },
+      ],
+    }));
+
+    // Issue 7 has a pull request waiting for review; issue 8 is new.
+    world.board.items[0] = {
+      itemId: 'item-7',
+      status: 'In review',
+      issue: ISSUE,
+    };
+
+    world.repoHost.openPullRequests.set(
+      'acme/app:agent/issue-7',
+      {
+        number: 9,
+        url: 'https://github.com/acme/app/pull/9',
+        headSha: 'abc1234',
+      },
+    );
+
+    const second = {
+      repository: 'acme/app',
+      number: 8,
+    };
+
+    world.board.items.push({
+      itemId: 'item-8',
+      status: 'Ready',
+      issue: second,
+    });
+
+    world.repoHost.issues.set(
+      keyOf(second),
+      {
+        ...(await world.repoHost.getIssue(ISSUE)),
+        ref: second,
+      },
+    );
+
+    world.repoHost.labelActors.set(
+      keyOf(second),
+      {
+        login: 'maintainer',
+        permission: 'write',
+        labelledAt: new Date('2026-01-01T00:00:00Z'),
+      },
+    );
+
+    const report = await tick(
+      world.dependencies,
+      { dryRun: true },
+    );
+
+    expect(report.entries.map((entry) => [
+      entry.stage,
+      entry.itemId,
+      entry.action.kind,
+    ])).toEqual([
+      [
+        'review',
+        'item-7',
+        'run',
+      ],
+      [
+        'implement',
+        'item-8',
+        'deferred',
+      ],
+    ]);
   });
 
   it('moves the card forward again when a succeeded run left it behind', async () => {

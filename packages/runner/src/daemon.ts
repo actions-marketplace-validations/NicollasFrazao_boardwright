@@ -13,7 +13,9 @@ export interface DaemonOptions {
 
   /** Aborted on SIGINT or SIGTERM: the current tick finishes, no new one starts. */
   readonly signal: AbortSignal;
-  readonly tick: () => Promise<TickReport>;
+
+  /** One tick; it receives the provider's pause the previous tick reported, so the pause outlives a tick. */
+  readonly tick: (pausedUntil: Date | undefined) => Promise<TickReport>;
   readonly sleep: (ms: number, signal: AbortSignal) => Promise<void>;
   readonly logger: Logger;
 }
@@ -25,21 +27,28 @@ export interface DaemonOptions {
  * @remarks
  * A tick is never cut short: the signal is checked before starting one and the wait ends early when it
  * aborts. A tick's own per-item errors are part of its report; only a tick that throws counts as a failure.
+ * When the provider pauses for a usage limit, the daemon keeps its pace, so the stages without an agent go
+ * on, and hands the pause to the next tick, which starts no agent session until then (ADR 0008).
  */
 export async function runDaemon(options: DaemonOptions): Promise<number> {
   let ticks = 0;
   let failures = 0;
+  let pausedUntil: Date | undefined;
 
   while (!isStopping(options.signal)) {
     try {
-      const report = await options.tick();
+      const report = await options.tick(pausedUntil);
 
       ticks += 1;
       failures = 0;
+      pausedUntil = report.pausedUntil;
 
       options.logger.info(
         'daemon.tick',
-        summarize(report),
+        {
+          ...summarize(report),
+          ...pausedUntil === undefined ? {} : { pausedUntil: pausedUntil.toISOString() },
+        },
       );
     } catch (error) {
       failures += 1;

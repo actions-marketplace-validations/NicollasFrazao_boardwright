@@ -41,11 +41,14 @@ const limitsOverride = {
 /** Where the implement stage claims an item, and where board hygiene moves a parent that started. */
 const IN_PROGRESS = 'In Progress';
 
+/** Where a pull request waits for review, and where the conclude stage parks an umbrella for a person. */
+const IN_REVIEW = 'In review';
+
 const implementStage = z.object({
   id: z.literal('implement'),
   when: z.object({ status: statusName }).prefault({ status: 'Ready' }),
   claim: z.object({ status: statusName }).prefault({ status: IN_PROGRESS }),
-  done: z.object({ status: statusName }).prefault({ status: 'In review' }),
+  done: z.object({ status: statusName }).prefault({ status: IN_REVIEW }),
   blocked: z.object({ status: statusName }).prefault({ status: 'Todo' }),
   context: z.object({
     phase: phase.default('E'),
@@ -60,7 +63,7 @@ const implementStage = z.object({
 
 const reviewStage = z.object({
   id: z.literal('review'),
-  when: z.object({ status: statusName }).prefault({ status: 'In review' }),
+  when: z.object({ status: statusName }).prefault({ status: IN_REVIEW }),
   context: z.object({
     phase: phase.default('R'),
     agent: z.string().min(1).default('code-reviewer'),
@@ -80,7 +83,7 @@ const reviewStage = z.object({
 
 const addressFeedbackStage = z.object({
   id: z.literal('address-feedback'),
-  when: z.object({ status: statusName }).prefault({ status: 'In review' }),
+  when: z.object({ status: statusName }).prefault({ status: IN_REVIEW }),
   context: z.object({
     phase: phase.default('E'),
     agent: z.string().min(1).default('feature-developer'),
@@ -100,6 +103,26 @@ const refineStage = z.object({
   context: z.object({
     phase: phase.default('P'),
     agent: z.string().min(1).default('architect-specialist'),
+    agentByLabel: z.record(
+      z.string(),
+      z.string().min(1),
+    ).default({}),
+  }).prefault({}),
+  ...limitsOverride,
+}).strict();
+
+/**
+ * Checks an umbrella issue's scope once its sub-issues are closed, and closes it when all of it is met (ADR 0009).
+ * Gaps park the card in In review: every stage that starts there needs a pull request, which an umbrella never has.
+ */
+const concludeStage = z.object({
+  id: z.literal('conclude'),
+  when: z.object({ status: statusName }).prefault({ status: IN_PROGRESS }),
+  done: z.object({ status: statusName }).prefault({ status: 'Done' }),
+  blocked: z.object({ status: statusName }).prefault({ status: IN_REVIEW }),
+  context: z.object({
+    phase: phase.default('V'),
+    agent: z.string().min(1).default('code-reviewer'),
     agentByLabel: z.record(
       z.string(),
       z.string().min(1),
@@ -140,7 +163,7 @@ const DEFAULT_MERGE_ROUNDS = 10;
 
 const mergeStage = z.object({
   id: z.literal('merge'),
-  when: z.object({ status: statusName }).prefault({ status: 'In review' }),
+  when: z.object({ status: statusName }).prefault({ status: IN_REVIEW }),
 
   /** `auto` merges when the policy passes; `agent` also asks a gatekeeper agent, which can veto, never force. */
   mode: z.enum([
@@ -162,6 +185,9 @@ const mergeStage = z.object({
   ]).default('squash'),
   require: z.object({
     agentApproval: z.boolean().default(true),
+
+    /** Merges only a head the verify stage passed; off by default, since the stage is opt-in. */
+    verify: z.boolean().default(false),
     maxChangedLines: z.int().positive().default(DEFAULT_MAX_CHANGED_LINES),
     deniedPaths: z.array(z.string().min(1)).default([...DEFAULT_MERGE_DENIED_PATHS]),
     optInLabel: z.string().min(1).nullable().default('boardwright:merge'),
@@ -172,6 +198,58 @@ const mergeStage = z.object({
   timeoutMinutes: z.int().positive().optional(),
 }).strict();
 
+/** How long the verify stage waits for the started application to accept connections. */
+const DEFAULT_READY_TIMEOUT_SECONDS = 120;
+
+const HIGHEST_PORT = 65_535;
+
+/** A shell command of the verify stage, from the config only: a pull request never chooses what runs. */
+const command = z.string().trim().min(1);
+
+/** A variable name the verify stage may pass from the runner's environment to its commands. */
+const variableName = z.string().regex(
+  /^[A-Z_][A-Z0-9_]*$/u,
+  'expected an environment variable name',
+);
+
+const verifyStage = z.object({
+  id: z.literal('verify'),
+  when: z.object({ status: statusName }).prefault({ status: IN_REVIEW }),
+
+  /** Installs and builds first, with the network limited to `provider.sandbox.allowedDomains`. */
+  prepare: command.optional(),
+
+  /**
+   * Lets `start`, `run` and `stop` reach `provider.sandbox.allowedDomains`. Off by default: they reach only the
+   * local machine, so the check depends on nothing outside it; install in `prepare`.
+   */
+  allowNetwork: z.boolean().default(false),
+
+  /** Starts the application in the background, for as long as `run` runs; leave it out when `run` needs no server. */
+  start: command.optional(),
+
+  /** A local port `run` waits for until the started application accepts connections on it. */
+  waitForPort: z.int().min(1).max(HIGHEST_PORT).optional(),
+  readyTimeoutSeconds: z.int().positive().default(DEFAULT_READY_TIMEOUT_SECONDS),
+
+  /** The check itself: its exit code is the result. */
+  run: command,
+
+  /** Runs after `run`, whatever happened, before the started application is stopped. */
+  stop: command.optional(),
+
+  /** Variables of the runner's environment the commands see; credentials are never passed, even when listed. */
+  passEnvironment: z.array(variableName).default([]),
+  maxAttempts: z.int().positive().optional(),
+  timeoutMinutes: z.int().positive().optional(),
+}).strict().refine(
+  (stage) => stage.waitForPort === undefined || stage.start !== undefined,
+  {
+    error: 'waitForPort needs a start command',
+    path: ['waitForPort'],
+  },
+);
+
 const stage = z.discriminatedUnion(
   'id',
   [
@@ -179,6 +257,8 @@ const stage = z.discriminatedUnion(
     reviewStage,
     addressFeedbackStage,
     refineStage,
+    concludeStage,
+    verifyStage,
     mergeStage,
   ],
 );
@@ -207,7 +287,7 @@ const boardHygiene = z.object({
     ]),
     started: z.array(statusName).default([
       IN_PROGRESS,
-      'In review',
+      IN_REVIEW,
     ]),
     status: statusName.default(IN_PROGRESS),
   }).strict().prefault({}),
@@ -269,6 +349,9 @@ export type PipelineConfig = z.output<typeof pipelineConfigSchema>;
 /** One stage of a validated configuration. */
 export type StageConfig = PipelineConfig['stages'][number];
 
+/** A stage that runs an agent, with the playbook it loads: every stage but verify, which runs commands. */
+export type AgentStageConfig = Exclude<StageConfig, { readonly id: 'verify' }>;
+
 /** The limits that apply to one stage: its own overrides over the global guard rails. */
 export interface StageLimits {
   readonly maxTurns: number;
@@ -314,6 +397,11 @@ export function parsePipelineConfig(input: unknown): PipelineConfig {
   return result.data;
 }
 
+/** Whether a stage starts an agent session: every stage but verify, and merge only in `agent` mode. */
+export function runsAnAgent(stage: StageConfig): stage is AgentStageConfig {
+  return stage.id !== 'verify' && (stage.id !== 'merge' || stage.mode === 'agent');
+}
+
 /** The limits of a stage, falling back to the global guard rails. */
 export function stageLimits(
   config: PipelineConfig,
@@ -322,7 +410,7 @@ export function stageLimits(
   const timeoutMinutes = stageConfig.timeoutMinutes ?? config.guardRails.timeoutMinutes;
 
   return {
-    maxTurns: stageConfig.maxTurns ?? config.guardRails.maxTurns,
+    maxTurns: (stageConfig.id === 'verify' ? undefined : stageConfig.maxTurns) ?? config.guardRails.maxTurns,
     timeoutMs: timeoutMinutes * MS_PER_MINUTE,
     maxAttempts: stageConfig.maxAttempts ?? config.guardRails.maxAttempts,
     staleAfterMs: (timeoutMinutes + STALE_GRACE_MINUTES) * MS_PER_MINUTE,

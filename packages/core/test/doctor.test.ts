@@ -53,6 +53,27 @@ describe('diagnose', () => {
     ]);
   });
 
+  it('checks the Status a verify stage reads and no playbook for it, since it runs no agent', async () => {
+    const world = scenario(baseConfig({
+      stages: [
+        {
+          id: 'verify',
+          when: { status: 'Testing' },
+          run: 'make e2e',
+        },
+      ],
+    }));
+
+    const report = await run(world);
+
+    expect(lines(
+      report.checks,
+      'fail',
+    ).join('\n')).toContain('Testing');
+
+    expect(report.checks.some((check) => check.subject.endsWith(' verify'))).toBe(false);
+  });
+
   it('checks the playbook of every agent the stage can pick, labels included', async () => {
     const world = scenario();
 
@@ -217,9 +238,10 @@ describe('diagnose', () => {
 });
 
 describe('diagnose: the GitHub App', () => {
-  function withApp(installationOf: AppInstallationsPort['installationOf']): ReturnType<typeof diagnose> {
-    const world = scenario();
-
+  function withApp(
+    installationOf: AppInstallationsPort['installationOf'],
+    world = scenario(),
+  ): ReturnType<typeof diagnose> {
     return diagnose({
       config: world.dependencies.config,
       board: world.board,
@@ -261,6 +283,51 @@ describe('diagnose: the GitHub App', () => {
     });
 
     expect(appCheck(report)?.detail).not.toContain('checks');
+  });
+
+  it('warns about statuses: write only when a verify stage sets the commit status', async () => {
+    const permissions = {
+      contents: 'write',
+      pull_requests: 'write',
+      issues: 'write',
+      checks: 'read',
+    };
+
+    const withVerify = await withApp(
+      () => Promise.resolve({ permissions }),
+      scenario(baseConfig({
+        stages: [
+          {
+            id: 'verify',
+            run: 'make e2e',
+          },
+        ],
+      })),
+    );
+
+    expect(appCheck(withVerify)).toMatchObject({
+      status: 'warn',
+      detail: expect.stringContaining('lacks statuses: write; add them for the verify stage\'s commit status (ADR 0006)') as unknown,
+    });
+
+    const granted = await withApp(
+      () => Promise.resolve({
+        permissions: {
+          ...permissions,
+          statuses: 'write',
+        },
+      }),
+      scenario(baseConfig({
+        stages: [
+          {
+            id: 'verify',
+            run: 'make e2e',
+          },
+        ],
+      })),
+    );
+
+    expect(appCheck(granted)?.status).toBe('ok');
   });
 
   it.each([

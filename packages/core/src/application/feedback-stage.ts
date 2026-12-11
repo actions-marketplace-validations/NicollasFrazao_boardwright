@@ -19,7 +19,15 @@ import { buildFeedbackPrompt } from './prompt.ts';
 
 /** Whether a pull request has anything to address. */
 export function hasFeedback(feedback: Feedback): boolean {
-  return feedback.threads.length > 0 || feedback.failingChecks.length > 0;
+  return needsFixes(feedback) || feedback.conflicting === true;
+}
+
+/** Whether the feedback asks for changes besides merging the base: threads, checks, a verify or a review. */
+function needsFixes(feedback: Feedback): boolean {
+  return feedback.threads.length > 0
+    || feedback.failingChecks.length > 0
+    || feedback.verifyFailure !== undefined
+    || feedback.reviewChanges !== undefined;
 }
 
 /**
@@ -69,17 +77,35 @@ export async function runFeedbackStage(
   });
 
   try {
+    const conflicts = feedback.conflicting === true ? await dependencies.workspaces.mergeBase(workspace) : [];
+
+    const blocked = conflictOutcome(
+      run,
+      {
+        workspace,
+        feedback,
+        conflicts,
+        pullRequestUrl: pullRequest.url,
+      },
+    );
+
+    if (blocked !== undefined) {
+      return await blocked(dependencies);
+    }
+
     return await addressIn(
       dependencies,
       run,
       {
         workspace,
         feedback,
+        conflicts,
         pullRequestUrl: pullRequest.url,
         prompt: buildFeedbackPrompt({
           issue: run.issue,
           pullRequest,
           feedback,
+          conflicts,
           workspace,
           context: await dependencies.context.load(
             workspace.path,
@@ -107,6 +133,7 @@ async function addressIn(
   round: {
     readonly workspace: Workspace;
     readonly feedback: Feedback;
+    readonly conflicts: readonly string[];
     readonly pullRequestUrl: string;
     readonly prompt: string;
   },
@@ -126,6 +153,18 @@ async function addressIn(
     return outcome(
       result.status,
       result.summary,
+    );
+  }
+
+  const leftover = await dependencies.workspaces.unresolvedConflicts(
+    round.workspace,
+    round.conflicts,
+  );
+
+  if (leftover.length > 0) {
+    return outcome(
+      'failed',
+      `Conflicts with ${round.workspace.base} are left in: ${leftover.join(', ')}. Nothing was pushed.`,
     );
   }
 
@@ -189,6 +228,52 @@ async function addressIn(
     'succeeded',
     `${done}; resolved ${addressed.length} of ${round.feedback.threads.length} review threads.\n\n${result.summary}`,
   );
+}
+
+/** What a round that merged the base needs to decide before the agent runs. */
+interface MergedRound {
+  readonly workspace: Workspace;
+  readonly feedback: Feedback;
+  readonly conflicts: readonly string[];
+  readonly pullRequestUrl: string;
+}
+
+/**
+ * The outcome of a round the merge of the base settles without the agent: a conflict in a denied path
+ * goes to a person, and a clean merge with nothing else to address is pushed as it is.
+ */
+function conflictOutcome(
+  run: ImplementRun,
+  round: MergedRound,
+): ((dependencies: ImplementStageDependencies) => Promise<StageOutcome>) | undefined {
+  const denied = findDeniedPaths(
+    round.conflicts,
+    run.deniedPaths,
+  );
+
+  if (denied.length > 0) {
+    return () => Promise.resolve(outcome(
+      'blocked',
+      `The pull request conflicts with ${round.workspace.base} in denied paths: ${denied.join(', ')}. A person needs to merge ${round.workspace.base} into the branch.`,
+    ));
+  }
+
+  if (
+    round.feedback.conflicting !== true
+    || round.conflicts.length > 0
+    || needsFixes(round.feedback)
+  ) {
+    return undefined;
+  }
+
+  return async (dependencies) => {
+    await dependencies.workspaces.push(round.workspace);
+
+    return outcome(
+      'succeeded',
+      `Merged ${round.workspace.base} into ${round.pullRequestUrl} without conflicts.`,
+    );
+  };
 }
 
 function outcome(

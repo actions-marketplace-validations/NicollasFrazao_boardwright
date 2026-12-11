@@ -9,7 +9,7 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "0.3.331",
+    "@anthropic-ai/claude-agent-sdk": "0.3.337",
     "@boardwright/core": "0.0.0",
     "zod": "4.6.7"
   },

@@ -18,6 +18,7 @@ const ISSUE = {
 };
 
 const REPORT: TickReport = {
+  pausedUntil: undefined,
   board: [],
   entries: [
     {
@@ -100,6 +101,49 @@ describe('runDaemon', () => {
     });
   });
 
+  it('hands the pause of the provider a tick reports to the next tick, and logs it', async () => {
+    const controller = new AbortController();
+    const pausedUntil = new Date('2026-11-24T17:00:00Z');
+    const received: (Date | undefined)[] = [];
+    const logger = new MemoryLogger();
+
+    const reports = [
+      {
+        ...REPORT,
+        pausedUntil,
+      },
+      REPORT,
+      REPORT,
+    ];
+
+    await runDaemon({
+      intervalMs: 60_000,
+      maxBackoffMs: 300_000,
+      signal: controller.signal,
+      logger,
+      tick: (until) => {
+        received.push(until);
+
+        const report = reports.shift() ?? REPORT;
+
+        if (reports.length === 0) {
+          controller.abort();
+        }
+
+        return Promise.resolve(report);
+      },
+      sleep: () => Promise.resolve(),
+    });
+
+    expect(received).toEqual([
+      undefined,
+      pausedUntil,
+      undefined,
+    ]);
+
+    expect(logger.entries.find((entry) => entry.event === 'daemon.tick')?.fields).toMatchObject({ pausedUntil: '2026-11-24T17:00:00.000Z' });
+  });
+
   it('finishes the tick it is in when the signal aborts, and does not wait after it', async () => {
     const controller = new AbortController();
     let sleeps = 0;
@@ -171,6 +215,7 @@ describe('daemon helpers', () => {
 
   it('counts board hygiene apart from the stages', () => {
     expect(summarize({
+      pausedUntil: undefined,
       board: [
         {
           action: {

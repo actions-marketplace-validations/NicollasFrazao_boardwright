@@ -17,6 +17,16 @@ export interface BoardItem {
 
   /** The issue's parent, when it is a sub-issue. */
   readonly parent?: IssueRef;
+
+  /** The issue's title, labels and state, when the adapter read them with the item. */
+  readonly summary?: IssueSummary;
+}
+
+/** What the board can tell about an item's issue without reading the issue itself. */
+export interface IssueSummary {
+  readonly title: string;
+  readonly labels: readonly string[];
+  readonly isOpen: boolean;
 }
 
 /** The board: a GitHub Project (v2) and its Status field. */
@@ -64,6 +74,9 @@ export interface Issue {
 export interface LabelActor {
   readonly login: string;
   readonly permission: RepositoryPermission;
+
+  /** When the label was last added, so a stage can tell a person's go-ahead from an older one. */
+  readonly labelledAt: Date;
 }
 
 /** A pull request the pipeline opened or found. */
@@ -119,6 +132,18 @@ export interface Feedback {
 
   /** Names of the checks of the head commit that failed; checks still running are not listed. */
   readonly failingChecks: readonly string[];
+
+  /** The pipeline's verify comment on the head commit when it failed, with the command's output; absent otherwise. */
+  readonly verifyFailure?: string;
+
+  /**
+   * The body of the pipeline's newest review of the head commit when it asks for changes; absent otherwise.
+   * Findings GitHub could not place on the diff live only there, never in a thread.
+   */
+  readonly reviewChanges?: string;
+
+  /** Set when the pull request conflicts with its base branch, so the branch needs the base merged in. */
+  readonly conflicting?: true;
 }
 
 /** What the review stage posts on a pull request: a review that comments, never one that approves. */
@@ -145,9 +170,59 @@ export interface PullRequestDraft {
   readonly assignees: readonly string[];
 }
 
+/** What the pipeline asks the repository host to open as a new issue. */
+export interface IssueDraft {
+  readonly repository: string;
+  readonly title: string;
+  readonly body: string;
+
+  /** The logins to assign: the parent issue's, so the sub-issue reaches the same people. */
+  readonly assignees: readonly string[];
+}
+
+/** A sub-issue of an issue, as GitHub's sub-issues link them. */
+export interface SubIssue {
+  readonly ref: IssueRef;
+  readonly title: string;
+  readonly body: string;
+  readonly labels: readonly string[];
+  readonly isOpen: boolean;
+
+  /** How a closed sub-issue was closed; `undefined` while it is open or when GitHub gave no reason. */
+  readonly closedAs: 'completed' | 'not-planned' | undefined;
+}
+
+/** A commit status the pipeline sets on a pull request's head, as a check a ruleset can require. */
+export interface CommitStatus {
+  readonly repository: string;
+  readonly sha: string;
+
+  /** The status's name among the checks, `boardwright/verify`. */
+  readonly context: string;
+  readonly state: 'success' | 'failure';
+
+  /** One line shown next to the status. */
+  readonly description: string;
+}
+
 /** Issues, comments and pull requests on the repository host. */
 export interface RepoHostPort {
   getIssue(ref: IssueRef): Promise<Issue>;
+
+  /** The sub-issues of an issue, in their order on the parent. */
+  listSubIssues(ref: IssueRef): Promise<SubIssue[]>;
+
+  /** Opens an issue in the draft's repository; resolves its reference. */
+  createIssue(draft: IssueDraft): Promise<IssueRef>;
+
+  /** Links an existing issue of the same repository as the last sub-issue of `parent`. */
+  addSubIssue(parent: IssueRef, child: IssueRef): Promise<void>;
+
+  /** Replaces the body of an issue. */
+  updateIssueBody(ref: IssueRef, body: string): Promise<void>;
+
+  /** Closes an issue as completed. */
+  closeIssue(ref: IssueRef): Promise<void>;
 
   /** The open issues of a repository created at or after `createdAfter`, newest first. */
   listRecentIssues(repository: string, createdAfter: Date): Promise<IssueRef[]>;
@@ -187,6 +262,9 @@ export interface RepoHostPort {
 
   /** Posts a review that only comments; it never approves or requests changes. */
   submitReview(review: ReviewDraft): Promise<void>;
+
+  /** Sets a commit status on a commit, as the pipeline's identity. */
+  setCommitStatus(status: CommitStatus): Promise<void>;
 }
 
 /** A checkout prepared for one run. */
@@ -218,6 +296,15 @@ export interface WorkspacePort {
   /** Whether the run committed anything: commits after `startSha`. */
   hasCommits(workspace: Workspace): Promise<boolean>;
 
+  /**
+   * Merges `origin/<base>` into the branch, never rebasing: a clean merge is committed, a conflicting one is
+   * left in progress. Resolves the paths still in conflict; empty when the merge was clean.
+   */
+  mergeBase(workspace: Workspace): Promise<string[]>;
+
+  /** Which of `paths` still hold a conflict: unmerged in the index, or with a conflict marker in a line. */
+  unresolvedConflicts(workspace: Workspace, paths: readonly string[]): Promise<string[]>;
+
   /** Pushes the branch without force. */
   push(workspace: Workspace): Promise<void>;
 
@@ -228,8 +315,11 @@ export interface WorkspacePort {
 export interface AgentRequest {
   readonly stage: string;
 
-  /** `change` edits and commits; `review` reads and reports a verdict; `plan` reads and reports a plan. */
-  readonly task: 'change' | 'review' | 'plan';
+  /**
+   * `change` edits and commits; `review` reads and reports a verdict; `plan` reads and reports a plan;
+   * `conclude` reads and reports, per criterion of an umbrella issue, whether it is met.
+   */
+  readonly task: 'change' | 'review' | 'plan' | 'conclude';
   readonly cwd: string;
   readonly prompt: string;
   readonly maxTurns: number;
@@ -251,9 +341,15 @@ export interface AppInstallationsPort {
 
 /** How an agent session ended. */
 export interface AgentResult {
-  /** `blocked` means the agent stopped to ask a person something, as the prompt tells it to. */
-  readonly status: 'completed' | 'blocked' | 'failed';
+  /**
+   * `blocked` means the agent stopped to ask a person something, as the prompt tells it to. `paused` means
+   * the provider refused the run for a usage limit: nothing about the work went wrong (ADR 0008).
+   */
+  readonly status: 'completed' | 'blocked' | 'failed' | 'paused';
   readonly summary: string;
+
+  /** For a `paused` run, when the provider takes runs again, if it said. */
+  readonly resumeAt?: Date;
   readonly pullRequest: {
     readonly title: string;
     readonly body: string;
@@ -270,6 +366,38 @@ export interface AgentResult {
 
   /** The plan of a `plan` task, in Markdown. */
   readonly plan: string | undefined;
+
+  /**
+   * For a `plan` task that found the issue too large for one pull request: the sub-issues to open instead,
+   * in the order they land. Absent or empty when the issue fits in one pull request.
+   */
+  readonly split?: readonly PlannedSubIssue[];
+
+  /** The check of a `conclude` task. */
+  readonly conclusion?: Conclusion;
+}
+
+/** What a `conclude` task found, criterion by criterion (ADR 0009). */
+export interface Conclusion {
+  readonly criteria: readonly CheckedCriterion[];
+
+  /** A suggested follow-up issue for each criterion that is not met; the pipeline only lists them. */
+  readonly followUps: readonly PlannedSubIssue[];
+}
+
+/** One criterion, task-list item or "done when" line of an umbrella issue, and what the check found. */
+export interface CheckedCriterion {
+  readonly criterion: string;
+  readonly verdict: 'met' | 'unmet' | 'unclear';
+
+  /** Where the check saw it: a file, a test, a sub-issue. */
+  readonly evidence: string;
+}
+
+/** One sub-issue a plan proposes, with the body a later refine run plans it from. */
+export interface PlannedSubIssue {
+  readonly title: string;
+  readonly body: string;
 }
 
 /** An agent runtime (Claude first). */
@@ -312,6 +440,42 @@ export interface StageContext {
 /** Reads a checked-out repository's guidance for agents. */
 export interface ContextProvider {
   load(root: string, selector: ContextSelector): Promise<StageContext>;
+}
+
+/** A script the verify stage runs in a checkout. */
+export interface ShellRequest {
+  readonly cwd: string;
+
+  /** A Bash script, built by the stage from the config's commands. */
+  readonly script: string;
+  readonly timeoutMs: number;
+
+  /** Names of the runner's variables the script may see; the adapter never passes a credential. */
+  readonly passEnvironment: readonly string[];
+
+  /** `allowed`: the sandbox's allowed hosts and the local machine. `local`: the local machine only. */
+  readonly network: 'allowed' | 'local';
+}
+
+/** How a script ended. */
+export interface ShellResult {
+  /** `undefined` when the script was killed: it timed out or could not start. */
+  readonly exitCode: number | undefined;
+
+  /** The end of what the script printed, stdout and stderr together. */
+  readonly output: string;
+  readonly isTimedOut: boolean;
+}
+
+/**
+ * Runs the verify stage's scripts in a sandbox: no credential file or variable, no Docker socket, and only
+ * the sandbox's allowed hosts.
+ */
+export interface ShellPort {
+  run(request: ShellRequest): Promise<ShellResult>;
+
+  /** What the machine lacks to run a sandboxed script, one line each; empty when nothing is missing. */
+  missingDependencies(): Promise<string[]>;
 }
 
 /** The current time. */

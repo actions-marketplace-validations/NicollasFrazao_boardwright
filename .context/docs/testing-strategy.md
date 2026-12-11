@@ -37,6 +37,35 @@ rejects. The first real run (#41) found one: the report schemas declared a JSON 
 does not know (#42). When the provider hands the SDK something the CLI validates, test it the way the
 CLI does, as `report-schemas.test.ts` compiles the schemas with a draft-07 validator.
 
+## Conventions
+
+- **Files mirror the code**: the test of `packages/<package>/src/<path>/<module>.ts` is
+  `packages/<package>/test/<module>.test.ts` (`src/application/tick.ts` → `test/tick.test.ts`); a test
+  that covers one behaviour across modules is named after the behaviour (`github/test/merge.test.ts`).
+  A local ESLint rule or a script keeps its test next to it as `<name>.test.mjs`.
+- A test names the behaviour, not the method: `it('leaves the item alone on the next tick: it is no
+  longer in Ready')`. The `describe` names the unit and the case (`tick: the happy path`).
+- **Arrange, act, assert**: three blocks separated by a blank line, one act per test, and one reason
+  to fail.
+- **Fakes over mocks.** Every port has an in-memory fake in `packages/testing/src/fakes.ts`
+  (`FakeBoard`, `FakeRepoHost`, `FakeWorkspaces`, `FakeAgent`, `FakeContext`, `FakeMerger`,
+  `MemoryLogger`), reused by every test of that port; the GitHub adapters run against `GitHubReplay`
+  (`packages/testing/src/github-replay.ts`) instead of a mocked Octokit. A fake records what was done
+  (`board.moves`, `repoHost.bodies(issue)`), so a test asserts on the result, not on calls. `vi.fn`
+  and `vi.mock` are not used.
+- **A catalogue of builders.** Test data comes from the named builders of `@boardwright/testing`, each
+  with valid defaults, so a test states only what it is about: `scenario()` wires a fake of every port
+  around one triggered issue, `baseConfig(overrides)` is a valid pipeline config, `ISSUE` is the
+  triggered issue, `firstStage(config)` its first stage, and `SequentialRunIds` gives predictable run
+  ids. A test file adds a local builder (`request()`, `events()`) only for data no other file needs.
+- Time is injected through the `Clock` port, never read from the system in the core; tests move a
+  `FakeClock` with `advance(ms)`, never sleep.
+- **Limits that keep the suite fast and deterministic**: a unit test has no network (Octokit gets
+  `GitHubReplay` as its `fetch`, and a request no route matches fails), no disk outside a temporary
+  directory it creates with `mkdtemp` and removes, and no random source it does not control (run ids
+  come from `SequentialRunIds`). A timeout under test is a short `timeoutMs` handed to the code, not a
+  wait in the test.
+
 ## Running Tests
 
 ```bash

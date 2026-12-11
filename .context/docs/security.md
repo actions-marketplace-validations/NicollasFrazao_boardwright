@@ -43,8 +43,12 @@ the people who could have made the change themselves.
   to run a config with a merge stage without one. The App's key is read from a file or a secret, never
   stored by boardwright, and its installation tokens last an hour; the key's variable is removed from the
   agent's environment, and the agent's sandbox denies reading `~/.config/boardwright`.
-- **The App writes as the pipeline:** with an App, the run markers, the plan, the notices, the reviews and
-  the resolved threads go out as `<app>[bot]`; the board, the push and the pull request stay on the main
+- **The App writes as the pipeline:** with an App, the run markers, the plan, the sub-issues a plan splits
+  an issue into, the conclude reports and the umbrella issue they close, the notices, the reviews, the
+  resolved threads and the `boardwright/verify` commit status go out as `<app>[bot]`. The conclude stage only reads the default branch, and closes
+  an issue only when its agent reported every criterion met with evidence; `unclear` never closes. The sub-issues
+  carry no trigger label: a label the App added would not count anyway (the App has no triage role), so
+  releasing them stays with a person; the board, the push and the pull request stay on the main
   token (GitHub Apps cannot reach a personal account's Projects v2, and the App must not be the author of
   the pull requests it may approve). The merger merges at the
   evaluated head commit (`sha`), so a push after the evaluation fails the merge instead of merging
@@ -73,8 +77,10 @@ The Claude provider (`packages/agent-claude/src/claude-provider.ts`) starts ever
 - shell commands in the Claude Code sandbox (`provider.sandbox`, on by default): they cannot read the
   usual credential files of the machine's home (the GitHub CLI's token, boardwright's App key, SSH and
   cloud keys, registry tokens), they reach only the listed hosts, and they cannot retry outside the
-  sandbox. On Linux it needs `bubblewrap` and `socat`; without them the session refuses to start rather
-  than run unsandboxed. `allowUnixSockets` (off by default) lets commands reach Unix sockets, such as a
+  sandbox. They also do not see the credential variables (`CREDENTIAL_ENV_VARS`: the agent's own
+  `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`, a cloud provider's keys, the registries' and GitHub's
+  tokens), which Claude Code itself still receives outside the sandbox. On Linux it needs `bubblewrap`
+  and `socat`; without them the session refuses to start rather than run unsandboxed. `allowUnixSockets` (off by default) lets commands reach Unix sockets, such as a
   test database's; because the Linux sandbox cannot allow one socket by path, it allows every socket the
   files let a command reach, and the provider hides the dangerous ones: Docker and containerd, the
   user's runtime directories (the Claude sessions, D-Bus, GnuPG, SSH agents), the system D-Bus, X11,
@@ -110,6 +116,45 @@ is wrong the day it is written.
   `sha512` integrity before unpacking; a mismatch stops the run with nothing installed.
 - A workflow that runs the Action on `pull_request` from a fork gets no secrets, so the tick fails on the
   missing token. Never run it on `pull_request_target`: the board token would meet untrusted code.
+
+## The monitoring screen
+
+`boardwright serve` (`packages/runner/src/monitor.ts`) is a local, read-only HTTP server:
+
+- It binds to `127.0.0.1` only and answers `GET /` and `GET /api/status`; any other method is refused.
+- It answers only requests whose `Host` is its own address (`127.0.0.1:<port>` or `localhost:<port>`),
+  so a web page that rebinds its domain to the machine cannot read the status (DNS rebinding).
+- The status carries issue titles, Status, run markers and pull request links, never a token. It is
+  read with the same trusted-author rule as the stages, so an untrusted comment cannot fake a run.
+- The page is self-contained, under a `default-src 'none'` content security policy, and sets every
+  value from GitHub as text, never as HTML.
+
+## The verify stage
+
+The verify stage (`packages/shell`, [ADR 0006](adr/0006-verify-stage-runs-commands-in-a-sandbox.md)) is
+the one place the pipeline runs a pull request's code outside an agent session: the config's `start` and
+`run` start the application and run its checks from the checked-out head. What an agent could not do
+before it, it still cannot do:
+
+- **What runs.** Only the config's commands, which the board owner writes. The head's own scripts run as
+  those commands call them (a `Makefile`, `composer.json` scripts), as they would in CI; the stage applies
+  only to a head the pipeline's review approved.
+- **Files.** The script runs in Anthropic's sandbox runtime, with the same `CREDENTIAL_PATHS` hidden as the
+  agent's shell (`~/.config/gh`, `~/.config/boardwright`, `~/.ssh`…). It writes only in the checkout and a
+  scratch directory, removed after the run.
+- **Network.** `prepare` reaches only `provider.sandbox.allowedDomains`; `start`, `run` and `stop` reach
+  only the local machine, so the started application and the check reach each other and nothing else,
+  unless the config sets `allowNetwork` ([ADR 0007](adr/0007-verify-checks-offline-after-a-prepare-phase.md)). With `allowUnixSockets`, the Docker and other dangerous
+  sockets stay hidden, as for the agent, so `start` cannot use Docker.
+- **Environment.** A short list (`PATH`, `HOME`, the locale) plus `passEnvironment`. A credential variable
+  (`CREDENTIAL_ENV_VARS`) or any `BOARDWRIGHT_*` variable is never passed, even when listed.
+- **Output.** The end of the output (up to 12,000 characters) is posted on the pull request. With no
+  credential in reach of the script, it carries none of the runner's; whatever `passEnvironment` hands
+  the script, it can print.
+- **Result.** Recorded with a `boardwright:verify` marker that counts only from the pipeline's
+  identities, so a comment cannot fake a pass. The `boardwright/verify` commit status set next to it is
+  for people and rulesets; the merge policy never reads it, because anyone with `statuses: write` on the
+  repository can set a status with that name.
 
 ## Releases
 

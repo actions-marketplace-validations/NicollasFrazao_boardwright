@@ -87,6 +87,32 @@ function factsRoute(overrides: Record<string, unknown>): ReplayRoute {
                 },
               ],
             },
+            comments: {
+              nodes: [
+                {
+                  body: '<!-- boardwright:verify v=1 result=failed head=abc1234 -->',
+                  author: { login: 'pipeline-bot' },
+                },
+                {
+                  body: '<!-- boardwright:verify v=1 result=passed head=abc1234 -->',
+                  author: { login: 'pipeline-bot' },
+                },
+                {
+                  // Another head's result does not count for this one.
+                  body: '<!-- boardwright:verify v=1 result=failed head=old0000 -->',
+                  author: { login: 'pipeline-bot' },
+                },
+                {
+                  // A forged result from someone else is ignored, even as the latest comment.
+                  body: '<!-- boardwright:verify v=1 result=failed head=abc1234 -->',
+                  author: { login: 'someone' },
+                },
+                {
+                  body: 'Looks fine.',
+                  author: null,
+                },
+              ],
+            },
             commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] },
             ...overrides,
           },
@@ -97,7 +123,7 @@ function factsRoute(overrides: Record<string, unknown>): ReplayRoute {
 }
 
 describe('GitHubRepoHost.getMergeFacts', () => {
-  it('reads everything the policy needs, taking the verdict of the head commit only', async () => {
+  it('reads everything the policy needs, taking the verdict and the verify result of the head commit only', async () => {
     const { github } = client([factsRoute({})]);
 
     expect(await new GitHubRepoHost(github).getMergeFacts(
@@ -112,6 +138,7 @@ describe('GitHubRepoHost.getMergeFacts', () => {
       mergeability: 'mergeable',
       unresolvedThreads: 1,
       agentVerdict: 'approve',
+      verifyResult: 'passed',
       changedLines: 120,
       changedPaths: ['src/a.ts'],
       isAutoMergeEnabled: false,
@@ -164,11 +191,12 @@ describe('GitHubRepoHost.getMergeFacts', () => {
     ]);
   });
 
-  it('reports no checks, no verdict and auto-merge already on', async () => {
+  it('reports no checks, no verdict, no verify result and auto-merge already on', async () => {
     const { github } = client([
       factsRoute({
         commits: { nodes: [{ commit: { statusCheckRollup: null } }] },
         reviews: { nodes: [] },
+        comments: { nodes: [] },
         autoMergeRequest: { enabledAt: '2026-11-24T12:00:00Z' },
       }),
     ]);
@@ -180,6 +208,7 @@ describe('GitHubRepoHost.getMergeFacts', () => {
 
     expect(facts.checks).toBe('none');
     expect(facts.agentVerdict).toBeUndefined();
+    expect(facts.verifyResult).toBeUndefined();
     expect(facts.isAutoMergeEnabled).toBe(true);
   });
 });

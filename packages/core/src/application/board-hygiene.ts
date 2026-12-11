@@ -262,7 +262,7 @@ async function inferField(
 }
 
 async function startParents(pass: Pass): Promise<void> {
-  const rule = pass.dependencies.config.board.parents;
+  const rule = parentRule(pass.dependencies.config);
 
   for (const {
     parent,
@@ -288,6 +288,25 @@ async function startParents(pass: Pass): Promise<void> {
       ),
     );
   }
+}
+
+/**
+ * The parent rule of the config. A parent the conclude stage parked for a person (its `blocked` Status) also
+ * counts as not started: a sub-issue that starts, such as a follow-up of the gaps, brings it back, so the
+ * stage checks it again once that sub-issue closes (ADR 0009).
+ */
+function parentRule(config: PipelineConfig): PipelineConfig['board']['parents'] {
+  const rule = config.board.parents;
+
+  const parked = config.stages.flatMap((stage) => stage.id === 'conclude' && stage.blocked.status !== rule.status ? [stage.blocked.status] : []);
+
+  return {
+    ...rule,
+    notStarted: [...new Set([
+      ...rule.notStarted,
+      ...parked,
+    ])],
+  };
 }
 
 /** Hygiene changes only the items of the allowlisted repositories, like every stage. */

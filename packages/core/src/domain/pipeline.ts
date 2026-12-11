@@ -10,8 +10,14 @@ export const PREVC_PHASES: readonly PrevcPhase[] = [
   'C',
 ];
 
-/** What happened to a run, as recorded in the markers on its issue. */
-export type RunEvent = 'started' | 'succeeded' | 'failed' | 'blocked' | 'denied' | 'gave-up';
+/**
+ * What happened to a run, as recorded in the markers on its issue.
+ *
+ * @remarks
+ * `paused` means the agent's provider refused the run for a usage limit: nothing was wrong with the work,
+ * so it does not count as an attempt, and the stage waits until the marker's `until` (ADR 0008).
+ */
+export type RunEvent = 'started' | 'succeeded' | 'failed' | 'blocked' | 'denied' | 'paused' | 'gave-up';
 
 /** The events a run can end with. */
 export type RunOutcomeEvent = Exclude<RunEvent, 'started' | 'gave-up'>;

@@ -163,6 +163,69 @@ export class GitWorkspaces implements WorkspacePort {
     return Number(count.trim()) > 0;
   }
 
+  /**
+   * Merges `origin/<base>` into the branch with a merge commit when it is clean; a conflicting merge stays in
+   * progress for the agent to resolve and commit. Never rebases, so the push stays a fast-forward.
+   */
+  async mergeBase(workspace: Workspace): Promise<string[]> {
+    try {
+      await this.git(
+        workspace.path,
+        [
+          'merge',
+          '--no-ff',
+          '--no-edit',
+          `origin/${workspace.base}`,
+        ],
+      );
+
+      return [];
+    } catch (error) {
+      const conflicts = await this.unmergedPaths(workspace);
+
+      if (conflicts.length === 0) {
+        throw error;
+      }
+
+      return conflicts;
+    }
+  }
+
+  /** The paths still unmerged in the index, or holding a conflict marker at the start of a line. */
+  async unresolvedConflicts(
+    workspace: Workspace,
+    paths: readonly string[],
+  ): Promise<string[]> {
+    if (paths.length === 0) {
+      return [];
+    }
+
+    const unmerged = await this.unmergedPaths(workspace);
+
+    const marked = await this.git(
+      workspace.path,
+      [
+        'grep',
+        '--files-with-matches',
+        '--extended-regexp',
+        '^(<<<<<<<|>>>>>>>)( |$)',
+        '--',
+        ...paths,
+      ],
+    ).then(
+      lines,
+      () => [],
+    );
+
+    return [...new Set([
+      ...unmerged,
+      ...marked,
+    ])].filter((path) => paths.includes(path)).sort((
+      left,
+      right,
+    ) => left.localeCompare(right));
+  }
+
   /** Pushes the branch to `origin` without force; a rejected push fails the run instead of overwriting. */
   async push(workspace: Workspace): Promise<void> {
     await this.git(
@@ -335,6 +398,17 @@ export class GitWorkspaces implements WorkspacePort {
     }
 
     return clone;
+  }
+
+  private async unmergedPaths(workspace: Workspace): Promise<string[]> {
+    return lines(await this.git(
+      workspace.path,
+      [
+        'diff',
+        '--name-only',
+        '--diff-filter=U',
+      ],
+    ));
   }
 
   private async git(

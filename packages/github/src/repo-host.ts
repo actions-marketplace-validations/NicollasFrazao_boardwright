@@ -1,7 +1,9 @@
 import type {
   ChecksState,
+  CommitStatus,
   Feedback,
   Issue,
+  IssueDraft,
   MergeFacts,
   Mergeability,
   IssueComment,
@@ -12,8 +14,13 @@ import type {
   RepoHostPort,
   RepositoryPermission,
   ReviewDraft,
+  SubIssue,
 } from '@boardwright/core';
-import { parseReviewMarker } from '@boardwright/core';
+import {
+  parseReviewMarker,
+  parseVerifyMarker,
+  type VerifyMarker,
+} from '@boardwright/core';
 import {
   isNotFound,
   isUnprocessable,
@@ -24,6 +31,10 @@ import {
 const FEEDBACK_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
+      headRefOid
+      mergeable
+      comments(last: 50) { nodes { body author { login } } }
+      reviews(last: 20) { nodes { body author { login } commit { oid } } }
       reviewThreads(first: 100) {
         nodes { id isResolved path line comments(last: 1) { nodes { body } } }
       }
@@ -73,9 +84,26 @@ interface CheckRollup {
   readonly contexts: { readonly nodes: readonly CheckContext[] };
 }
 
+/** A comment of a pull request's conversation, as the queries read it. */
+interface ConversationComment {
+  readonly body: string;
+  readonly author: { readonly login: string } | null;
+}
+
+/** A review as the feedback query reads it. */
+interface FeedbackReview {
+  readonly body: string;
+  readonly author: { readonly login: string } | null;
+  readonly commit: { readonly oid: string } | null;
+}
+
 interface FeedbackQuery {
   readonly repository: {
     readonly pullRequest: {
+      readonly headRefOid: string;
+      readonly mergeable: string;
+      readonly comments: { readonly nodes: readonly ConversationComment[] };
+      readonly reviews: { readonly nodes: readonly FeedbackReview[] };
       readonly reviewThreads: {
         readonly nodes: readonly {
           readonly id: string;
@@ -103,6 +131,7 @@ const MERGE_FACTS_QUERY = `query($owner: String!, $name: String!, $number: Int!)
       files(first: 100) { nodes { path } }
       reviewThreads(first: 100) { nodes { isResolved } }
       reviews(last: 50) { nodes { body author { login } commit { oid } } }
+      comments(last: 50) { nodes { body author { login } } }
       commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
     }
   }
@@ -136,6 +165,7 @@ interface MergeFactsQuery {
           readonly commit: { readonly oid: string } | null;
         }[];
       };
+      readonly comments: { readonly nodes: readonly ConversationComment[] };
       readonly commits: { readonly nodes: readonly { readonly commit: RollupCommit }[] };
     };
   };
@@ -315,6 +345,31 @@ export class GitHubRepoHost implements RepoHostPort {
     return kept;
   }
 
+  /** The pipeline's latest verify comment for the head commit, with its marker; `undefined` without one. */
+  private async verifyOf(
+    comments: readonly ConversationComment[],
+    headSha: string,
+  ): Promise<{
+    readonly marker: VerifyMarker;
+    readonly body: string;
+  } | undefined> {
+    const ours = await this.byPipeline(
+      comments,
+      (comment) => comment.author?.login,
+    );
+
+    return ours
+      .map((comment) => ({
+        marker: parseVerifyMarker(comment.body),
+        body: comment.body,
+      }))
+      .filter((entry): entry is {
+        readonly marker: VerifyMarker;
+        readonly body: string;
+      } => entry.marker?.headSha === headSha)
+      .at(-1);
+  }
+
   /** The issue's title, body, label names and whether it is open. */
   async getIssue(ref: IssueRef): Promise<Issue> {
     const { data } = await this.client.rest.issues.get({
@@ -330,6 +385,107 @@ export class GitHubRepoHost implements RepoHostPort {
       isOpen: data.state === 'open',
       assignees: (data.assignees ?? []).map((user) => user.login),
     };
+  }
+
+  /** The sub-issues of an issue, in their order on the parent; the first 100 are enough for a split. */
+  async listSubIssues(ref: IssueRef): Promise<SubIssue[]> {
+    const { data } = await this.client.rest.issues.listSubIssues({
+      ...splitRepository(ref.repository),
+      issue_number: ref.number,
+      per_page: 100,
+    });
+
+    return data.map((subIssue) => ({
+      ref: {
+        repository: subIssue.repository?.full_name ?? ref.repository,
+        number: subIssue.number,
+      },
+      title: subIssue.title,
+      body: subIssue.body ?? '',
+      labels: subIssue.labels.map((label) => typeof label === 'string' ? label : label.name ?? ''),
+      isOpen: subIssue.state === 'open',
+      closedAs: closedAs(subIssue.state_reason),
+    }));
+  }
+
+  /** Replaces the body of an issue, as the pipeline's actor. */
+  async updateIssueBody(
+    ref: IssueRef,
+    body: string,
+  ): Promise<void> {
+    const client = await this.actorFor(ref.repository);
+
+    await client.rest.issues.update({
+      ...splitRepository(ref.repository),
+      issue_number: ref.number,
+      body,
+    });
+  }
+
+  /** Closes an issue as completed, as the pipeline's actor. */
+  async closeIssue(ref: IssueRef): Promise<void> {
+    const client = await this.actorFor(ref.repository);
+
+    await client.rest.issues.update({
+      ...splitRepository(ref.repository),
+      issue_number: ref.number,
+      state: 'closed',
+      state_reason: 'completed',
+    });
+  }
+
+  /** Sets a commit status, as the pipeline's actor: the App needs `statuses: write`. */
+  async setCommitStatus(status: CommitStatus): Promise<void> {
+    const client = await this.actorFor(status.repository);
+
+    await client.rest.repos.createCommitStatus({
+      ...splitRepository(status.repository),
+      sha: status.sha,
+      context: status.context,
+      state: status.state,
+      description: status.description,
+    });
+  }
+
+  /** Opens an issue with its assignees, as the pipeline's actor; resolves its reference. */
+  async createIssue(draft: IssueDraft): Promise<IssueRef> {
+    const client = await this.actorFor(draft.repository);
+
+    const { data } = await client.rest.issues.create({
+      ...splitRepository(draft.repository),
+      title: draft.title,
+      body: draft.body,
+      assignees: [...draft.assignees],
+    });
+
+    return {
+      repository: draft.repository,
+      number: data.number,
+    };
+  }
+
+  /**
+   * Links an issue as the last sub-issue of `parent`, as the pipeline's actor.
+   *
+   * @remarks
+   * The endpoint takes the child's id, not its number, so the child is read first.
+   */
+  async addSubIssue(
+    parent: IssueRef,
+    child: IssueRef,
+  ): Promise<void> {
+    const { data } = await this.client.rest.issues.get({
+      ...splitRepository(child.repository),
+      issue_number: child.number,
+    });
+
+    const client = await this.actorFor(parent.repository);
+
+    await client.rest.issues.addSubIssue({
+      ...splitRepository(parent.repository),
+      issue_number: parent.number,
+      sub_issue_id: data.id,
+    });
   }
 
   /**
@@ -402,12 +558,17 @@ export class GitHubRepoHost implements RepoHostPort {
       },
     );
 
-    const login = events.findLast((event) => isLabeledWith(
+    const labelled = events.findLast((event) => isLabeledWith(
       event,
       label,
-    ))?.actor.login;
+    ));
 
-    if (login === undefined) {
+    const login = labelled?.actor.login;
+
+    if (
+      labelled === undefined
+      || login === undefined
+    ) {
       return undefined;
     }
 
@@ -417,6 +578,7 @@ export class GitHubRepoHost implements RepoHostPort {
         repository,
         login,
       ),
+      labelledAt: new Date(labelled.created_at),
     };
   }
 
@@ -549,7 +711,20 @@ export class GitHubRepoHost implements RepoHostPort {
     const pullRequest = data.repository?.pullRequest;
     const contexts = pullRequest?.commits.nodes[0]?.commit.statusCheckRollup?.contexts.nodes ?? [];
 
+    const verify = pullRequest === undefined || pullRequest === null ? undefined : await this.verifyOf(
+      pullRequest.comments.nodes,
+      pullRequest.headRefOid,
+    );
+
+    const reviewChanges = pullRequest === undefined || pullRequest === null ? undefined : await this.changesRequestedAt(
+      pullRequest.reviews.nodes,
+      pullRequest.headRefOid,
+    );
+
     return {
+      ...verify?.marker.result === 'failed' ? { verifyFailure: verify.body } : {},
+      ...reviewChanges === undefined ? {} : { reviewChanges },
+      ...pullRequest?.mergeable === 'CONFLICTING' ? { conflicting: true } : {},
       threads: (pullRequest?.reviewThreads.nodes ?? [])
         .filter((thread) => !thread.isResolved)
         .map((thread) => ({
@@ -560,6 +735,22 @@ export class GitHubRepoHost implements RepoHostPort {
         })),
       failingChecks: contexts.flatMap((context) => failingCheckName(context)),
     };
+  }
+
+  /** The body of the pipeline's newest review of the head commit when its verdict is `changes`. */
+  private async changesRequestedAt(
+    reviews: readonly FeedbackReview[],
+    headSha: string,
+  ): Promise<string | undefined> {
+    const ours = await this.byPipeline(
+      reviews,
+      (review) => review.author?.login,
+    );
+
+    const newest = ours.findLast((review) => review.commit?.oid === headSha
+      && parseReviewMarker(review.body)?.headSha === headSha);
+
+    return newest !== undefined && parseReviewMarker(newest.body)?.verdict === 'changes' ? newest.body : undefined;
   }
 
   /** Marks a review thread resolved. */
@@ -622,6 +813,10 @@ export class GitHubRepoHost implements RepoHostPort {
       mergeability: mergeabilityOf(pullRequest.mergeable),
       unresolvedThreads: pullRequest.reviewThreads.nodes.filter((thread) => !thread.isResolved).length,
       agentVerdict: verdicts.at(-1)?.verdict,
+      verifyResult: (await this.verifyOf(
+        pullRequest.comments.nodes,
+        headSha,
+      ))?.marker.result,
       changedLines: pullRequest.additions + pullRequest.deletions,
       changedPaths: pullRequest.files.nodes.map((file) => file.path),
       isAutoMergeEnabled: pullRequest.autoMergeRequest !== null,
@@ -795,6 +990,19 @@ export class GitHubRepoHost implements RepoHostPort {
 
 function toPermission(value: string | undefined): RepositoryPermission | undefined {
   return value !== undefined && ROLE_PERMISSIONS.has(value) ? value as RepositoryPermission : undefined;
+}
+
+/** How GitHub says an issue closed, in the port's terms; a reopened or open issue has no close reason. */
+function closedAs(stateReason: string | null | undefined): SubIssue['closedAs'] {
+  switch (stateReason) {
+    case 'completed':
+      return 'completed';
+    case 'not_planned':
+    case 'duplicate':
+      return 'not-planned';
+    default:
+      return undefined;
+  }
 }
 
 function isLabeledWith(

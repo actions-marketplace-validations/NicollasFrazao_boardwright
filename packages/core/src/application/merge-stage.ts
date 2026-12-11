@@ -53,6 +53,7 @@ export interface MergeJudgement {
 export function policyOf(stage: MergeStageConfig): MergePolicy {
   return {
     requireAgentApproval: stage.require.agentApproval,
+    requireVerify: stage.require.verify,
     maxChangedLines: stage.require.maxChangedLines,
     deniedPaths: stage.require.deniedPaths,
     optInLabel: stage.require.optInLabel ?? undefined,

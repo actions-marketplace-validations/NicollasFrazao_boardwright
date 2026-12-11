@@ -14,6 +14,7 @@
     "@boardwright/core": "0.0.0",
     "@boardwright/git": "0.0.0",
     "@boardwright/github": "0.0.0",
+    "@boardwright/shell": "0.0.0",
     "yaml": "2.9.1"
   }
 }

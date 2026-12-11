@@ -3,6 +3,7 @@ import type {
   BoardItem,
   BoardPort,
   IssueRef,
+  IssueSummary,
 } from '@boardwright/core';
 import {
   splitRepository,
@@ -71,6 +72,9 @@ interface ItemsPage {
         };
         readonly content: {
           readonly number?: number;
+          readonly title?: string;
+          readonly state?: string;
+          readonly labels?: { readonly nodes: readonly ({ readonly name: string } | null)[] };
           readonly repository?: { readonly nameWithOwner: string };
           readonly parent?: {
             readonly number: number;
@@ -107,7 +111,7 @@ const ITEMS_QUERY = `query($id: ID!, $after: String, $field: String!) {
             nodes { ... on ProjectV2ItemFieldSingleSelectValue { name field { ... on ProjectV2SingleSelectField { name } } } }
           }
           content {
-            ... on Issue { number repository { nameWithOwner } parent { number repository { nameWithOwner } } }
+            ... on Issue { number title state labels(first: 50) { nodes { name } } repository { nameWithOwner } parent { number repository { nameWithOwner } } }
           }
         }
       }
@@ -390,7 +394,7 @@ function singleSelectFieldsOf(nodes: readonly (SingleSelectNode | null)[]): Read
 }
 
 /** The single-select values and the parent of an item, when the response has them. */
-function optionalDetails(node: ItemsPage['node']['items']['nodes'][number]): Pick<BoardItem, 'fields' | 'parent'> {
+function optionalDetails(node: ItemsPage['node']['items']['nodes'][number]): Pick<BoardItem, 'fields' | 'parent' | 'summary'> {
   const fields: Record<string, string> = {};
 
   for (const value of node.fieldValues?.nodes ?? []) {
@@ -405,14 +409,33 @@ function optionalDetails(node: ItemsPage['node']['items']['nodes'][number]): Pic
   }
 
   const parent = node.content?.parent;
+  const summary = summaryOf(node.content);
 
   return {
     ...Object.keys(fields).length === 0 ? {} : { fields },
+    ...summary === undefined ? {} : { summary },
     ...parent === undefined || parent === null ? {} : {
       parent: {
         repository: parent.repository.nameWithOwner,
         number: parent.number,
       },
     },
+  };
+}
+
+/** The issue's title, labels and state, when the response carried all three. */
+function summaryOf(content: ItemsPage['node']['items']['nodes'][number]['content']): IssueSummary | undefined {
+  if (
+    content?.title === undefined
+    || content.state === undefined
+    || content.labels === undefined
+  ) {
+    return undefined;
+  }
+
+  return {
+    title: content.title,
+    labels: content.labels.nodes.flatMap((label) => label === null ? [] : [label.name]),
+    isOpen: content.state === 'OPEN',
   };
 }

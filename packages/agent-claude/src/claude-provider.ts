@@ -14,14 +14,19 @@ import {
   type SandboxSettings,
   type SDKMessage,
   type SDKResultMessage,
+  type SDKResultSuccess,
 } from '@anthropic-ai/claude-agent-sdk';
 import {
+  CREDENTIAL_ENV_VARS,
+  CREDENTIAL_PATHS,
+  DANGEROUS_SOCKET_PATHS,
   findDeniedPaths,
   type AgentProvider,
   type AgentRequest,
   type AgentResult,
 } from '@boardwright/core';
 import { z } from 'zod';
+import { resetTimeIn } from './usage-limit-reset.ts';
 
 /** The tools an implementing agent may use without asking; anything else is denied (`dontAsk`). */
 export const STAGE_TOOLS: readonly string[] = [
@@ -91,28 +96,6 @@ const READ_TOOLS: ReadonlyMap<string, readonly string[]> = new Map([
   ],
 ]);
 
-/**
- * Credential files a sandboxed shell command may not read: the GitHub CLI's token, boardwright's own App
- * key, and the usual keys and tokens of a developer's home. The Read tool is kept to the worktree by the guard.
- */
-export const CREDENTIAL_PATHS: readonly string[] = [
-  '~/.config/gh',
-  '~/.config/boardwright',
-  '~/.claude/.credentials.json',
-  '~/.ssh',
-  '~/.aws',
-  '~/.azure',
-  '~/.config/gcloud',
-  '~/.kube',
-  '~/.docker/config.json',
-  '~/.npmrc',
-  '~/.git-credentials',
-  '~/.netrc',
-  '~/.pypirc',
-  '~/.composer/auth.json',
-  '~/.config/composer/auth.json',
-];
-
 /** Where a glob pattern stops being a literal path. */
 const GLOB_SYNTAX = /[*?[{]/u;
 
@@ -120,6 +103,12 @@ const GLOB_SYNTAX = /[*?[{]/u;
 const FORBIDDEN_COMMAND = /\bgit\s+push\b|(?:^|[;&|(\s])gh\s/u;
 
 const MS_PER_MINUTE = 60_000;
+
+/** How much of the agent's final text the diagnostics show when its report could not be read. */
+const FINAL_TEXT_TAIL_CHARACTERS = 2000;
+
+/** How many mismatched field paths an unreadable report's failure names. */
+const MAX_REPORTED_PATHS = 5;
 
 const UNATTENDED = [
   'You are running unattended inside boardwright, an agentic delivery pipeline. No one answers questions during this session.',
@@ -180,11 +169,46 @@ const planReport = z.object({
   ]),
   summary: z.string(),
   plan: z.string(),
+
+  // The sub-issues to open instead, in order, when the issue is too large for one pull request.
+  split: z.array(z.object({
+    title: z.string().min(1),
+    body: z.string().min(1),
+  })).optional(),
 });
 
 /** The structured output a planning session must end with. */
 export const PLAN_REPORT_SCHEMA: Record<string, unknown> = z.toJSONSchema(
   planReport,
+  SCHEMA_DRAFT,
+);
+
+const concludeReport = z.object({
+  status: z.enum([
+    'completed',
+    'blocked',
+  ]),
+  summary: z.string(),
+
+  // One entry per criterion, task-list item and "done when" line of the umbrella issue (ADR 0009).
+  criteria: z.array(z.object({
+    criterion: z.string().min(1),
+    verdict: z.enum([
+      'met',
+      'unmet',
+      'unclear',
+    ]),
+    evidence: z.string().min(1),
+  })),
+  followUps: z.array(z.object({
+    title: z.string().min(1),
+    body: z.string().min(1),
+  })),
+});
+
+/** The structured output a conclude session must end with. */
+export const CONCLUDE_REPORT_SCHEMA: Record<string, unknown> = z.toJSONSchema(
+  concludeReport,
   SCHEMA_DRAFT,
 );
 
@@ -221,6 +245,15 @@ export interface ClaudeProviderOptions {
 
   /** The config's `provider.sandbox`; without it, shell commands run unsandboxed. */
   readonly sandbox?: AgentSandbox;
+
+  /**
+   * Receives what only the runner's owner should see, such as the end of the agent's final text when its
+   * report could not be read; never posted to GitHub.
+   */
+  readonly diagnostics?: (message: string) => void;
+
+  /** The current time, to read a reset time the provider writes as a wall-clock time; defaults to the system clock. */
+  readonly now?: () => Date;
 }
 
 /** Whether the agent's shell commands run in the SDK's sandbox, the hosts they may reach, and Unix sockets. */
@@ -229,26 +262,6 @@ export interface AgentSandbox {
   readonly allowedDomains: readonly string[];
   readonly allowUnixSockets?: boolean;
 }
-
-/**
- * Unix sockets a sandboxed command must never reach, even when sockets are allowed: Docker and containerd
- * (root on the host), the user's runtime directories (the Claude sessions, D-Bus, GnuPG and SSH agents),
- * the system D-Bus, X11 and snapd. On Linux the sandbox cannot filter sockets by path, so they are hidden
- * from the files instead.
- */
-export const DANGEROUS_SOCKET_PATHS: readonly string[] = [
-  '/var/run/docker.sock',
-  '/run/docker.sock',
-  '/run/containerd',
-  '/var/run/containerd',
-  '/run/user',
-  '/run/dbus',
-  '/var/run/dbus',
-  // eslint-disable-next-line sonarjs/publicly-writable-directories -- a path hidden from the agent, never written to
-  '/tmp/.X11-unix',
-  '/run/snapd.socket',
-  '/run/snapd-snap.socket',
-];
 
 /**
  * The Claude provider: one Claude Agent SDK session per stage run.
@@ -264,10 +277,16 @@ export class ClaudeAgentProvider implements AgentProvider {
 
   private readonly sandbox: AgentSandbox | undefined;
 
+  private readonly diagnostics: ((message: string) => void) | undefined;
+
+  private readonly now: () => Date;
+
   constructor(options: ClaudeProviderOptions = {}) {
     this.query = options.query ?? sdkQuery;
     this.environment = options.environment ?? process.env;
     this.sandbox = options.sandbox;
+    this.diagnostics = options.diagnostics;
+    this.now = options.now ?? (() => new Date());
   }
 
   /** Runs the session to its result, aborting it when the stage's time runs out. */
@@ -280,6 +299,8 @@ export class ClaudeAgentProvider implements AgentProvider {
       },
       request.timeoutMs,
     );
+
+    let refusal: UsageLimit | undefined;
 
     try {
       let result: SDKResultMessage | undefined;
@@ -294,19 +315,55 @@ export class ClaudeAgentProvider implements AgentProvider {
         if (message.type === 'result') {
           result = message;
         }
+
+        refusal = usageLimitIn(message) ?? refusal;
       }
 
-      return abort.signal.aborted ? timedOut(request) : toAgentResult(
+      if (abort.signal.aborted) {
+        return timedOut(request);
+      }
+
+      return refusal !== undefined && !hasSucceeded(result) ? paused(
+        this.withResetTime(
+          refusal,
+          resultText(result),
+        ),
+        resultText(result),
+      ) : toAgentResult(
         result,
         request.task,
+        (finalText) => this.diagnostics?.(`The agent's final text ended with:\n${finalText.slice(-FINAL_TEXT_TAIL_CHARACTERS)}`),
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
 
-      return abort.signal.aborted ? timedOut(request) : failed(`The agent session failed: ${message}`);
+      if (abort.signal.aborted) {
+        return timedOut(request);
+      }
+
+      const limit = refusal ?? (USAGE_LIMIT_TEXT.test(message) ? { resetsAt: undefined } : undefined);
+
+      return limit === undefined ? failed(`The agent session failed: ${message}`) : paused(
+        this.withResetTime(
+          limit,
+          message,
+        ),
+        message,
+      );
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /** The limit with the reset time its text gives, when the session itself gave none. */
+  private withResetTime(
+    limit: UsageLimit,
+    text: string,
+  ): UsageLimit {
+    return { resetsAt: limit.resetsAt ?? resetTimeIn(
+      text,
+      this.now(),
+    ) };
   }
 
   /** The SDK options of a run; exposed for tests and for reading what a session is allowed to do. */
@@ -534,8 +591,8 @@ function deny(reason: string): HookJSONOutput {
 }
 
 /**
- * The SDK's sandbox for the agent's shell commands: no credential file, only the listed hosts, and no
- * retry outside the sandbox. With `allowUnixSockets`, commands may connect to Unix sockets, and the
+ * The SDK's sandbox for the agent's shell commands: no credential file or credential variable, only the
+ * listed hosts, and no retry outside the sandbox. With `allowUnixSockets`, commands may connect to Unix sockets, and the
  * dangerous ones (and the SSH agent's directory) are hidden.
  *
  * @remarks
@@ -546,6 +603,11 @@ export function sandboxSettings(
   sandbox: AgentSandbox,
   environment: Readonly<Record<string, string | undefined>> = {},
 ): SandboxSettings {
+  const credentials = { envVars: CREDENTIAL_ENV_VARS.map((name) => ({
+    name,
+    mode: 'deny' as const,
+  })) };
+
   if (sandbox.allowUnixSockets !== true) {
     return {
       enabled: true,
@@ -553,6 +615,7 @@ export function sandboxSettings(
       allowUnsandboxedCommands: false,
       filesystem: { denyRead: [...CREDENTIAL_PATHS] },
       network: { allowedDomains: [...sandbox.allowedDomains] },
+      credentials,
     };
   }
 
@@ -573,6 +636,7 @@ export function sandboxSettings(
       allowedDomains: [...sandbox.allowedDomains],
       allowAllUnixSockets: true,
     },
+    credentials,
   };
 }
 
@@ -590,6 +654,7 @@ export function withoutTokens(environment: Readonly<Environment>): Environment {
 function toAgentResult(
   result: SDKResultMessage | undefined,
   task: AgentRequest['task'],
+  onUnreadable: (finalText: string) => void,
 ): AgentResult {
   if (result === undefined) {
     return failed('The agent session ended without a result.');
@@ -600,17 +665,35 @@ function toAgentResult(
   }
 
   if (task === 'review') {
-    return toReviewResult(result.structured_output);
+    return toReviewResult(
+      result,
+      onUnreadable,
+    );
   }
 
   if (task === 'plan') {
-    return toPlanResult(result.structured_output);
+    return toPlanResult(
+      result,
+      onUnreadable,
+    );
+  }
+
+  if (task === 'conclude') {
+    return toConcludeResult(
+      result,
+      onUnreadable,
+    );
   }
 
   const report = agentReport.safeParse(result.structured_output);
 
   if (!report.success) {
-    return failed('The agent finished without reporting its result in the expected form.');
+    return unreadableReport(
+      'result',
+      result,
+      report.error,
+      onUnreadable,
+    );
   }
 
   const {
@@ -641,14 +724,55 @@ function reportSchemaFor(task: AgentRequest['task']): Record<string, unknown> {
       return REVIEW_REPORT_SCHEMA;
     case 'plan':
       return PLAN_REPORT_SCHEMA;
+    case 'conclude':
+      return CONCLUDE_REPORT_SCHEMA;
   }
 }
 
-function toPlanResult(output: unknown): AgentResult {
-  const report = planReport.safeParse(output);
+function toConcludeResult(
+  result: SDKResultSuccess,
+  onUnreadable: (finalText: string) => void,
+): AgentResult {
+  const report = concludeReport.safeParse(result.structured_output);
 
   if (!report.success) {
-    return failed('The agent finished without reporting its plan in the expected form.');
+    return unreadableReport(
+      'check',
+      result,
+      report.error,
+      onUnreadable,
+    );
+  }
+
+  return {
+    status: report.data.status,
+    summary: report.data.summary,
+    pullRequest: undefined,
+    review: undefined,
+    addressedThreadIds: [],
+    plan: undefined,
+    ...report.data.status === 'completed' ? {
+      conclusion: {
+        criteria: report.data.criteria,
+        followUps: report.data.followUps,
+      },
+    } : {},
+  };
+}
+
+function toPlanResult(
+  result: SDKResultSuccess,
+  onUnreadable: (finalText: string) => void,
+): AgentResult {
+  const report = planReport.safeParse(result.structured_output);
+
+  if (!report.success) {
+    return unreadableReport(
+      'plan',
+      result,
+      report.error,
+      onUnreadable,
+    );
   }
 
   return {
@@ -658,14 +782,23 @@ function toPlanResult(output: unknown): AgentResult {
     review: undefined,
     addressedThreadIds: [],
     plan: report.data.status === 'completed' ? report.data.plan : undefined,
+    ...report.data.status === 'completed' && report.data.split !== undefined ? { split: report.data.split } : {},
   };
 }
 
-function toReviewResult(output: unknown): AgentResult {
-  const report = reviewReport.safeParse(output);
+function toReviewResult(
+  result: SDKResultSuccess,
+  onUnreadable: (finalText: string) => void,
+): AgentResult {
+  const report = reviewReport.safeParse(result.structured_output);
 
   if (!report.success) {
-    return failed('The agent finished without reporting its review in the expected form.');
+    return unreadableReport(
+      'review',
+      result,
+      report.error,
+      onUnreadable,
+    );
   }
 
   return {
@@ -680,6 +813,99 @@ function toReviewResult(output: unknown): AgentResult {
           comments: report.data.comments,
         }
       : undefined,
+  };
+}
+
+/**
+ * The failure of a session whose structured report could not be read: whether it was missing or which
+ * fields did not match, and how the session ended.
+ *
+ * @remarks
+ * Only field paths and the SDK's end-of-session facts, never the values or the agent's text: the summary is
+ * posted on the issue. The agent's final text goes to `onUnreadable`, which stays on the runner.
+ */
+function unreadableReport(
+  kind: 'result' | 'plan' | 'review' | 'check',
+  result: SDKResultSuccess,
+  error: z.ZodError,
+  onUnreadable: (finalText: string) => void,
+): AgentResult {
+  onUnreadable(result.result);
+
+  const what = result.structured_output === undefined || result.structured_output === null
+    ? 'it reported nothing'
+    : `these fields did not match: ${mismatchedPaths(error)}`;
+
+  const ending = [
+    `ended: ${result.terminal_reason ?? 'unknown'}`,
+    `stop reason: ${result.stop_reason ?? 'none'}`,
+    `turns: ${String(result.num_turns)}`,
+  ].join(', ');
+
+  return failed(`The agent finished without reporting its ${kind} in the expected form: ${what} (${ending}).`);
+}
+
+/** The distinct paths of the fields that failed validation, the root shown as `(the whole report)`. */
+function mismatchedPaths(error: z.ZodError): string {
+  const paths = new Set(error.issues.map((issue) => issue.path.length === 0 ? '(the whole report)' : issue.path.map(String).join('.')));
+
+  return [...paths].slice(
+    0,
+    MAX_REPORTED_PATHS,
+  ).join(', ');
+}
+
+/** A refusal of the provider for a usage limit, with the reset time when it gave one. */
+interface UsageLimit {
+  readonly resetsAt: Date | undefined;
+}
+
+/**
+ * The words Claude Code ends a session with when the subscription is out of usage. A fallback only: the
+ * session's `rate_limit_event` and the assistant message's `error` say it without parsing text.
+ */
+const USAGE_LIMIT_TEXT = /you['’]ve (?:hit|reached) your .*limit|out of usage credits/iu;
+
+const MS_PER_SECOND = 1000;
+
+/** The usage limit a session message reports, if it is one: a rejected rate limit or a rate-limited reply. */
+function usageLimitIn(message: SDKMessage): UsageLimit | undefined {
+  if (
+    message.type === 'rate_limit_event'
+    && message.rate_limit_info.status === 'rejected'
+  ) {
+    const resetsAt = message.rate_limit_info.resetsAt;
+
+    return { resetsAt: resetsAt === undefined ? undefined : new Date(resetsAt * MS_PER_SECOND) };
+  }
+
+  if (
+    message.type === 'assistant'
+    && message.error === 'rate_limit'
+  ) {
+    return { resetsAt: undefined };
+  }
+
+  return undefined;
+}
+
+/** A session can see a rejected limit and still finish, on overage; only one that did not finish paused. */
+function hasSucceeded(result: SDKResultMessage | undefined): boolean {
+  return result?.subtype === 'success' && !result.is_error;
+}
+
+function resultText(result: SDKResultMessage | undefined): string {
+  return result?.subtype === 'success' ? result.result : 'The session ended without a result.';
+}
+
+function paused(
+  limit: UsageLimit,
+  detail: string,
+): AgentResult {
+  return {
+    ...failed(`The provider refused the session for a usage limit: ${detail}`),
+    status: 'paused',
+    ...limit.resetsAt === undefined ? {} : { resumeAt: limit.resetsAt },
   };
 }
 

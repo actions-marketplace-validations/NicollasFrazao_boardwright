@@ -10,7 +10,12 @@ import type {
   Options,
   SDKMessage,
 } from '@anthropic-ai/claude-agent-sdk';
-import type { AgentRequest } from '@boardwright/core';
+import {
+  CREDENTIAL_ENV_VARS,
+  CREDENTIAL_PATHS,
+  DANGEROUS_SOCKET_PATHS,
+  type AgentRequest,
+} from '@boardwright/core';
 import {
   afterEach,
   beforeEach,
@@ -20,9 +25,8 @@ import {
 } from 'vitest';
 import {
   ClaudeAgentProvider,
-  CREDENTIAL_PATHS,
-  DANGEROUS_SOCKET_PATHS,
   guardTools,
+  CONCLUDE_REPORT_SCHEMA,
   PLAN_REPORT_SCHEMA,
   REPORT_SCHEMA,
   REVIEW_REPORT_SCHEMA,
@@ -614,6 +618,80 @@ describe('ClaudeAgentProvider: feedback rounds', () => {
   });
 });
 
+describe('ClaudeAgentProvider: conclude tasks', () => {
+  it('reads only, with the conclude schema, and returns the check of a completed session', async () => {
+    const criteria = [
+      {
+        criterion: 'The API ships.',
+        verdict: 'met',
+        evidence: 'src/api.ts',
+      },
+    ];
+
+    const followUps = [
+      {
+        title: 'Add the screen',
+        body: 'Scope.',
+      },
+    ];
+
+    const fake = replying([
+      result({
+        structured_output: {
+          status: 'completed',
+          summary: 'Checked.',
+          criteria,
+          followUps,
+        },
+      }),
+    ]);
+
+    const outcome = await new ClaudeAgentProvider({
+      query: fake.query,
+      environment: {},
+    }).run(request({ task: 'conclude' }));
+
+    expect(fake.calls[0]?.options.disallowedTools).toContain('Write');
+
+    expect(fake.calls[0]?.options.outputFormat).toEqual({
+      type: 'json_schema',
+      schema: CONCLUDE_REPORT_SCHEMA,
+    });
+
+    expect(outcome.conclusion).toEqual({
+      criteria,
+      followUps,
+    });
+  });
+
+  it('returns no check for a blocked session, and fails one whose report does not match', async () => {
+    const run = (output: unknown): ReturnType<ClaudeAgentProvider['run']> => new ClaudeAgentProvider({
+      query: replying([result({ structured_output: output })]).query,
+      environment: {},
+    }).run(request({ task: 'conclude' }));
+
+    const blocked = await run({
+      status: 'blocked',
+      summary: 'Which branch?',
+      criteria: [],
+      followUps: [],
+    });
+
+    expect(blocked.status).toBe('blocked');
+    expect(blocked.conclusion).toBeUndefined();
+
+    const unreadable = await run({
+      status: 'completed',
+      summary: 'Checked.',
+      criteria: [{ criterion: 'It works.' }],
+      followUps: [],
+    });
+
+    expect(unreadable.status).toBe('failed');
+    expect(unreadable.summary).toContain('without reporting its check');
+  });
+});
+
 describe('ClaudeAgentProvider: plan tasks', () => {
   async function plan(
     output: unknown,
@@ -662,6 +740,39 @@ describe('ClaudeAgentProvider: plan tasks', () => {
     expect(outcome.plan).toBe('## Scope');
   });
 
+  it('returns the split a completed plan proposes, and none when the plan keeps the issue whole', async () => {
+    const split = [
+      {
+        title: 'Part 1',
+        body: 'Scope 1.',
+      },
+      {
+        title: 'Part 2',
+        body: 'Scope 2.',
+      },
+    ];
+
+    expect((await plan({
+      status: 'completed',
+      summary: 'Split.',
+      plan: '## Split',
+      split,
+    })).split).toEqual(split);
+
+    expect((await plan({
+      status: 'completed',
+      summary: 'Planned.',
+      plan: '## Scope',
+    })).split).toBeUndefined();
+
+    expect((await plan({
+      status: 'completed',
+      summary: 'Split.',
+      plan: '## Split',
+      split: [{ title: 'No body' }],
+    })).status).toBe('failed');
+  });
+
   it('carries no plan when blocked, and fails on a malformed report', async () => {
     expect((await plan({
       status: 'blocked',
@@ -682,13 +793,19 @@ describe('ClaudeAgentProvider: the sandbox', () => {
     allowedDomains: ['registry.npmjs.org'],
   };
 
-  it('runs shell commands in the SDK sandbox: no credential file, only the listed hosts, no way out', () => {
+  it('runs shell commands in the SDK sandbox: no credential file or variable, only the listed hosts, no way out', () => {
     expect(sandboxSettings(sandbox)).toEqual({
       enabled: true,
       failIfUnavailable: true,
       allowUnsandboxedCommands: false,
       filesystem: { denyRead: [...CREDENTIAL_PATHS] },
       network: { allowedDomains: ['registry.npmjs.org'] },
+      credentials: {
+        envVars: CREDENTIAL_ENV_VARS.map((name) => ({
+          name,
+          mode: 'deny',
+        })),
+      },
     });
 
     expect(CREDENTIAL_PATHS).toEqual(expect.arrayContaining([
@@ -696,6 +813,15 @@ describe('ClaudeAgentProvider: the sandbox', () => {
       '~/.config/boardwright',
       '~/.ssh',
     ]));
+
+    expect(CREDENTIAL_ENV_VARS).toEqual(expect.arrayContaining([
+      'ANTHROPIC_API_KEY',
+      'CLAUDE_CODE_OAUTH_TOKEN',
+      'AWS_SECRET_ACCESS_KEY',
+      'BOARDWRIGHT_APP_PRIVATE_KEY',
+    ]));
+
+    expect(CREDENTIAL_ENV_VARS.some((name) => name.startsWith('DB_'))).toBe(false);
   });
 
   it('lets commands reach Unix sockets only when asked, hiding the dangerous ones and the SSH agent', () => {
@@ -780,5 +906,216 @@ describe('ClaudeAgentProvider: the sandbox', () => {
     );
 
     expect(options.sandbox !== undefined).toBe(isSandboxed);
+  });
+});
+
+describe('ClaudeAgentProvider: a report it cannot read', () => {
+  const ending = {
+    terminal_reason: 'completed',
+    stop_reason: 'end_turn',
+    num_turns: 12,
+    result: 'Here is the plan, in prose instead of the report.',
+  };
+
+  async function runReporting(
+    task: AgentRequest['task'],
+    fields: Record<string, unknown>,
+  ): Promise<{
+    readonly summary: string;
+    readonly diagnostics: string[];
+  }> {
+    const diagnostics: string[] = [];
+
+    const outcome = await new ClaudeAgentProvider({
+      query: replying([result(fields)]).query,
+      environment: {},
+      diagnostics: (message) => diagnostics.push(message),
+    }).run(request({ task }));
+
+    expect(outcome.status).toBe('failed');
+
+    return {
+      summary: outcome.summary,
+      diagnostics,
+    };
+  }
+
+  it('says the plan was missing and how the session ended, and gives the final text to the runner only', async () => {
+    const {
+      summary,
+      diagnostics,
+    } = await runReporting(
+      'plan',
+      ending,
+    );
+
+    expect(summary).toBe('The agent finished without reporting its plan in the expected form: it reported nothing (ended: completed, stop reason: end_turn, turns: 12).');
+    expect(summary).not.toContain('in prose');
+    expect(diagnostics).toEqual(['The agent\'s final text ended with:\nHere is the plan, in prose instead of the report.']);
+  });
+
+  it('names the fields of a review that did not match, never their values', async () => {
+    const { summary } = await runReporting(
+      'review',
+      {
+        ...ending,
+        structured_output: {
+          status: 'completed',
+          summary: 'Looks fine.',
+          verdict: 'secret-looking-value',
+          comments: [],
+        },
+      },
+    );
+
+    expect(summary).toContain('these fields did not match: verdict (ended: completed');
+    expect(summary).not.toContain('secret-looking-value');
+  });
+
+  it('names the whole report when it is not an object, and says when the session\'s end is unknown', async () => {
+    const { summary } = await runReporting(
+      'change',
+      {
+        structured_output: 'done',
+        stop_reason: null,
+        num_turns: 3,
+        result: '',
+      },
+    );
+
+    expect(summary).toBe('The agent finished without reporting its result in the expected form: these fields did not match: (the whole report) (ended: unknown, stop reason: none, turns: 3).');
+  });
+
+  it('sends nothing to the diagnostics when the report is read, even one that says the work is blocked', async () => {
+    const diagnostics: string[] = [];
+
+    const outcome = await new ClaudeAgentProvider({
+      query: replying([
+        result({
+          ...ending,
+          structured_output: {
+            status: 'blocked',
+            summary: 'The tests do not pass.',
+          },
+        }),
+      ]).query,
+      environment: {},
+      diagnostics: (message) => diagnostics.push(message),
+    }).run(request());
+
+    expect(outcome.summary).toBe('The tests do not pass.');
+    expect(diagnostics).toEqual([]);
+  });
+});
+
+describe('ClaudeAgentProvider: a usage limit', () => {
+  const resetsAt = 1_764_950_400;
+
+  function rejected(): SDKMessage {
+    return {
+      type: 'rate_limit_event',
+      rate_limit_info: {
+        status: 'rejected',
+        resetsAt,
+        rateLimitType: 'five_hour',
+      },
+    } as unknown as SDKMessage;
+  }
+
+  /** A query that yields the messages and then ends with the error Claude Code throws for an error result. */
+  function failingAfter(
+    messages: SDKMessage[],
+    error: Error,
+  ): QueryFunction {
+    return async function* fakeQuery() {
+      await Promise.resolve();
+      yield* messages;
+
+      throw error;
+    };
+  }
+
+  const limitError = new Error('Claude Code returned an error result: You\'ve hit your 5-hour limit · resets 1:20pm (America/Sao_Paulo)');
+
+  it('pauses with the reset time of the rejected rate limit, instead of failing', async () => {
+    const outcome = await new ClaudeAgentProvider({
+      query: failingAfter(
+        [rejected()],
+        limitError,
+      ),
+      environment: {},
+    }).run(request());
+
+    expect(outcome.status).toBe('paused');
+    expect(outcome.resumeAt).toEqual(new Date(resetsAt * 1000));
+    expect(outcome.summary).toBe(`The provider refused the session for a usage limit: ${limitError.message}`);
+  });
+
+  it('reads the reset time from the error text when only the text says it', async () => {
+    const outcome = await new ClaudeAgentProvider({
+      query: failingAfter(
+        [],
+        limitError,
+      ),
+      environment: {},
+      now: () => new Date('2026-12-06T04:05:47Z'),
+    }).run(request());
+
+    expect(outcome.status).toBe('paused');
+    expect(outcome.resumeAt).toEqual(new Date('2026-12-06T16:20:00Z'));
+  });
+
+  it('pauses without a reset time when the error text gives none', async () => {
+    const outcome = await new ClaudeAgentProvider({
+      query: failingAfter(
+        [],
+        new Error('Claude Code returned an error result: You\'ve hit your 5-hour limit'),
+      ),
+      environment: {},
+    }).run(request());
+
+    expect(outcome.status).toBe('paused');
+    expect(outcome.resumeAt).toBeUndefined();
+  });
+
+  it('pauses when the reply was rate limited and the session ended with an error result', async () => {
+    const outcome = await new ClaudeAgentProvider({
+      query: replying([
+        {
+          type: 'assistant',
+          error: 'rate_limit',
+        } as unknown as SDKMessage,
+        result({
+          subtype: 'error_during_execution',
+          is_error: true,
+        }),
+      ]).query,
+      environment: {},
+    }).run(request());
+
+    expect(outcome.status).toBe('paused');
+    expect(outcome.summary).toBe('The provider refused the session for a usage limit: The session ended without a result.');
+  });
+
+  it('keeps the result of a session that finished in spite of a rejected limit', async () => {
+    const outcome = await new ClaudeAgentProvider({
+      query: replying([
+        rejected(),
+        result({
+          is_error: false,
+          result: 'Done.',
+          structured_output: {
+            status: 'completed',
+            summary: 'Added the feature.',
+            pullRequestTitle: 'feat(app): add the feature',
+            pullRequestBody: 'Adds it.',
+          },
+        }),
+      ]).query,
+      environment: {},
+    }).run(request());
+
+    expect(outcome.status).toBe('completed');
+    expect(outcome.resumeAt).toBeUndefined();
   });
 });

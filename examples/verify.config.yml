@@ -1,0 +1,43 @@
+# Implement, review, address feedback, verify and merge. After the review approves the head, the verify
+# stage checks it out on the runner's machine, installs in `prepare` (only the hosts below), then starts the
+# application and runs its smoke tests with the local machine only, in a sandbox (ADR 0006, ADR 0007): no
+# credential, no Docker. The exit code of `run` is the result; the merge waits for a pass. Verify runs on
+# the local runner only.
+project:
+  owner: your-login
+  number: 1
+repositories:
+  - your-login/your-laravel-app
+provider:
+  sandbox:
+    # The registries `prepare` installs from; everything else is unreachable.
+    allowedDomains:
+      - repo.packagist.org
+      - packagist.org
+      - codeload.github.com
+      - registry.npmjs.org
+stages:
+  - id: implement
+  - id: review
+    approve: true
+  - id: address-feedback
+  - id: verify
+    # Installs from the lockfiles, with the network.
+    prepare: |
+      composer install --no-interaction --no-progress
+      npm ci && npm run build
+    # From here on, the local machine only: build the state the check needs from scratch.
+    start: |
+      cp .env.example .env && php artisan key:generate
+      touch database/verify.sqlite
+      DB_CONNECTION=sqlite DB_DATABASE=database/verify.sqlite php artisan migrate --seed --force
+      DB_CONNECTION=sqlite DB_DATABASE=database/verify.sqlite php artisan serve --port=8000
+    waitForPort: 8000
+    readyTimeoutSeconds: 300
+    run: php artisan test --testsuite=Smoke
+    timeoutMinutes: 20
+  - id: merge
+    require:
+      agentApproval: true
+      # Merge only a head that passed verify.
+      verify: true

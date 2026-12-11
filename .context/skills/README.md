@@ -24,6 +24,7 @@ On-demand expertise for AI agents. Skills are task-specific procedures that get 
 | [Bug Investigation](./bug-investigation/SKILL.md) | Investigate bugs systematically and perform root cause analysis. Use when Investigating reported bugs, Diagnosing unexpected behavior, or Finding the root cause of issues | E, V |
 | [Feature Breakdown](./feature-breakdown/SKILL.md) | Break down features into implementable tasks. Use when Planning new feature implementation, Breaking large tasks into smaller pieces, or Creating implementation roadmap | P |
 | [Security Audit](./security-audit/SKILL.md) | Review code and infrastructure for security weaknesses. Use when Reviewing code for security vulnerabilities, Assessing authentication/authorization, or Checking for OWASP top 10 issues | R, V |
+| [Context Refresh](./context-refresh/SKILL.md) | Bring the context base back in step with the code after a period of changes. Use when guides describe code that moved, a phase ended, or an agent was misled by a stale document | C |
 
 ### Served by the dotcontext MCP
 
@@ -91,4 +92,4 @@ boardwright's stages select skills by these phases: refine → P, implement → 
 | R | Review | pr-review, code-review, security-audit |
 | E | Execution | commit-message, test-generation, bug-investigation |
 | V | Validation | pr-review, code-review, test-generation, security-audit |
-| C | Confirmation | commit-message, documentation |
+| C | Confirmation | commit-message, documentation, context-refresh |

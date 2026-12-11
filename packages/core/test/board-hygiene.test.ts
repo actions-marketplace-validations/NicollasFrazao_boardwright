@@ -237,8 +237,14 @@ describe('issuesNotOnBoard', () => {
 });
 
 /** A world whose config turns board hygiene on, with no item in a stage's Status. */
-function hygieneWorld(board: Record<string, unknown>): Scenario {
-  const world = scenario(baseConfig({ board }));
+function hygieneWorld(
+  board: Record<string, unknown>,
+  stages: readonly Record<string, unknown>[] = [{ id: 'implement' }],
+): Scenario {
+  const world = scenario(baseConfig({
+    board,
+    stages,
+  }));
 
   world.board.items.length = 0;
 
@@ -465,6 +471,55 @@ describe('tick: board hygiene', () => {
     // The parent left Ready before the stages ran, so the implement stage does not pick it up.
     expect(report.entries).toEqual([]);
     expect(world.board.statusOf('item-1')).toBe('In Progress');
+  });
+
+  it.each([
+    [
+      'brings back',
+      [{ id: 'conclude' }],
+      'In Progress',
+    ],
+    [
+      'leaves',
+      [{ id: 'implement' }],
+      'In review',
+    ],
+  ] as const)('%s a parent parked in In review when a sub-issue starts, as the conclude stage parks gaps', async (
+    _verb,
+    stages,
+    expected,
+  ) => {
+    const world = hygieneWorld(
+      { followSubIssues: true },
+      stages,
+    );
+
+    world.board.items.push(
+      {
+        itemId: 'item-1',
+        status: 'In review',
+        issue: {
+          repository: 'acme/app',
+          number: 1,
+        },
+      },
+      {
+        itemId: 'item-2',
+        status: 'In Progress',
+        issue: {
+          repository: 'acme/app',
+          number: 2,
+        },
+        parent: {
+          repository: 'acme/app',
+          number: 1,
+        },
+      },
+    );
+
+    await tick(world.dependencies);
+
+    expect(world.board.statusOf('item-1')).toBe(expected);
   });
 
   it('plans without writing in a dry run', async () => {

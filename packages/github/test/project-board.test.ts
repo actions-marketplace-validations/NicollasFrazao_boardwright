@@ -367,6 +367,58 @@ describe('ProjectBoard', () => {
     ]);
   });
 
+  it('reads the title, labels and state of each issue with the item', async () => {
+    const { board } = boardWith([
+      PROJECT,
+      itemsPage(
+        null,
+        [
+          {
+            id: 'item-3',
+            fieldValueByName: { name: 'Ready' },
+            content: {
+              number: 3,
+              title: 'Add the feature',
+              state: 'OPEN',
+              labels: {
+                nodes: [
+                  { name: 'boardwright:agent' },
+                  null,
+                ],
+              },
+              repository: { nameWithOwner: 'acme/app' },
+            },
+          },
+          {
+            id: 'item-4',
+            fieldValueByName: { name: 'Done' },
+            content: {
+              number: 4,
+              title: 'Fix the bug',
+              state: 'CLOSED',
+              labels: { nodes: [] },
+              repository: { nameWithOwner: 'acme/app' },
+            },
+          },
+        ],
+        null,
+      ),
+    ]);
+
+    expect((await board.listItems()).map((item) => item.summary)).toEqual([
+      {
+        title: 'Add the feature',
+        labels: ['boardwright:agent'],
+        isOpen: true,
+      },
+      {
+        title: 'Fix the bug',
+        labels: [],
+        isOpen: false,
+      },
+    ]);
+  });
+
   it('adds an issue by its node id and returns the item', async () => {
     const {
       board,

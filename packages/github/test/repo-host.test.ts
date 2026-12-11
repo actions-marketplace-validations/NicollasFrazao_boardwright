@@ -45,11 +45,13 @@ function hostWith(routes: ReplayRoute[]): {
 function labeled(
   login: string,
   label: string,
+  createdAt = '2026-12-05T10:00:00Z',
 ): unknown {
   return {
     event: 'labeled',
     actor: { login },
     label: { name: label },
+    created_at: createdAt,
   };
 }
 
@@ -188,10 +190,12 @@ describe('GitHubRepoHost: who released the issue', () => {
       labeled(
         'maintainer',
         'agent',
+        '2026-12-05T11:00:00Z',
       ),
       labeled(
         'someone-else',
         'bug',
+        '2026-12-05T12:00:00Z',
       ),
       {
         event: 'commented',
@@ -200,7 +204,7 @@ describe('GitHubRepoHost: who released the issue', () => {
     ],
   };
 
-  it('takes the latest person who added the label, with their role', async () => {
+  it('takes the latest person who added the label, with their role and when they added it', async () => {
     const { host } = hostWith([
       events,
       permission(
@@ -218,6 +222,7 @@ describe('GitHubRepoHost: who released the issue', () => {
     )).toEqual({
       login: 'maintainer',
       permission: 'maintain',
+      labelledAt: new Date('2026-12-05T11:00:00Z'),
     });
   });
 
@@ -261,6 +266,7 @@ describe('GitHubRepoHost: who released the issue', () => {
     )).toEqual({
       login: 'dependabot[bot]',
       permission: 'none',
+      labelledAt: new Date('2026-12-05T10:00:00Z'),
     });
   });
 
@@ -430,7 +436,7 @@ describe('GitHubRepoHost: repository and pull requests', () => {
 });
 
 describe('GitHubRepoHost: the pipeline\'s actor', () => {
-  it('posts comments and resolves threads as the actor, and reads with the main token', async () => {
+  it('posts comments, resolves threads and sets statuses as the actor, and reads with the main token', async () => {
     const replay = new GitHubReplay([
       {
         method: 'POST',
@@ -443,6 +449,12 @@ describe('GitHubRepoHost: the pipeline\'s actor', () => {
         path: '/graphql',
         query: 'resolveReviewThread',
         body: { data: { resolveReviewThread: { thread: { id: 'PRRT_1' } } } },
+      },
+      {
+        method: 'POST',
+        path: '/repos/acme/app/statuses/abc1234',
+        status: 201,
+        body: { id: 2 },
       },
       {
         method: 'GET',
@@ -493,9 +505,24 @@ describe('GitHubRepoHost: the pipeline\'s actor', () => {
       'PRRT_1',
     );
 
+    await host.setCommitStatus({
+      repository: 'acme/app',
+      sha: 'abc1234',
+      context: 'boardwright/verify',
+      state: 'failure',
+      description: 'make e2e exited with 2',
+    });
+
     await host.getIssue(ISSUE);
 
+    expect(replay.nth(2).body).toEqual({
+      context: 'boardwright/verify',
+      state: 'failure',
+      description: 'make e2e exited with 2',
+    });
+
     expect(authorizations).toEqual([
+      'app:token app-token',
       'app:token app-token',
       'app:token app-token',
       'main:token main-token',
@@ -925,12 +952,47 @@ describe('GitHubRepoHost: feedback', () => {
     };
   }
 
-  it('returns the unresolved threads with their latest comment and the failing checks only', async () => {
+  it('returns the unresolved threads with their latest comment, the failing checks only and a failed verify of the head', async () => {
     const {
       host,
       replay,
     } = hostWith([
       feedbackRoute({
+        headRefOid: 'abc1234',
+        mergeable: 'CONFLICTING',
+        comments: {
+          nodes: [
+            {
+              body: '<!-- boardwright:verify v=1 result=failed head=abc1234 -->\n`make e2e` exited with 2.',
+              author: { login: 'pipeline-bot' },
+            },
+            {
+              // Someone else's marker is not the pipeline's result.
+              body: '<!-- boardwright:verify v=1 result=passed head=abc1234 -->',
+              author: { login: 'someone' },
+            },
+          ],
+        },
+        reviews: {
+          nodes: [
+            {
+              body: '<!-- boardwright:review v=1 verdict=approve head=abc1234 -->',
+              author: { login: 'pipeline-bot' },
+              commit: { oid: 'abc1234' },
+            },
+            {
+              body: '<!-- boardwright:review v=1 verdict=changes head=abc1234 -->\nRefuse a `/` in room names.',
+              author: { login: 'pipeline-bot' },
+              commit: { oid: 'abc1234' },
+            },
+            {
+              // Someone else's change request is in a thread or not at all; it is not the pipeline's.
+              body: '<!-- boardwright:review v=1 verdict=changes head=abc1234 -->',
+              author: { login: 'someone' },
+              commit: { oid: 'abc1234' },
+            },
+          ],
+        },
         reviewThreads: {
           nodes: [
             {
@@ -997,6 +1059,9 @@ describe('GitHubRepoHost: feedback', () => {
       'acme/app',
       9,
     )).toEqual({
+      verifyFailure: '<!-- boardwright:verify v=1 result=failed head=abc1234 -->\n`make e2e` exited with 2.',
+      reviewChanges: '<!-- boardwright:review v=1 verdict=changes head=abc1234 -->\nRefuse a `/` in room names.',
+      conflicting: true,
       threads: [
         {
           id: 'PRRT_1',
@@ -1026,9 +1091,41 @@ describe('GitHubRepoHost: feedback', () => {
     });
   });
 
-  it('returns no feedback for a pull request without checks or that cannot be read', async () => {
+  it('returns no feedback for a pull request without checks, whose head passed verify and the review approved, or that cannot be read', async () => {
     const { host } = hostWith([
       feedbackRoute({
+        headRefOid: 'abc1234',
+        comments: {
+          nodes: [
+            {
+              body: '<!-- boardwright:verify v=1 result=failed head=old0000 -->',
+              author: { login: 'pipeline-bot' },
+            },
+            {
+              body: '<!-- boardwright:verify v=1 result=passed head=abc1234 -->',
+              author: { login: 'pipeline-bot' },
+            },
+          ],
+        },
+        reviews: {
+          nodes: [
+            {
+              body: '<!-- boardwright:review v=1 verdict=changes head=old0000 -->',
+              author: { login: 'pipeline-bot' },
+              commit: { oid: 'old0000' },
+            },
+            {
+              body: '<!-- boardwright:review v=1 verdict=changes head=abc1234 -->',
+              author: { login: 'pipeline-bot' },
+              commit: { oid: 'abc1234' },
+            },
+            {
+              body: '<!-- boardwright:review v=1 verdict=approve head=abc1234 -->',
+              author: { login: 'pipeline-bot' },
+              commit: { oid: 'abc1234' },
+            },
+          ],
+        },
         reviewThreads: { nodes: [] },
         commits: { nodes: [{ commit: { statusCheckRollup: null } }] },
       }),
@@ -1170,5 +1267,178 @@ describe('GitHubRepoHost: recent issues', () => {
       'acme/app',
       new Date('2026-11-22T12:00:00Z'),
     )).toEqual([]);
+  });
+});
+
+describe('GitHubRepoHost: sub-issues', () => {
+  it('lists the sub-issues of an issue in order, with their state', async () => {
+    const { host } = hostWith([
+      {
+        method: 'GET',
+        path: '/repos/acme/app/issues/7/sub_issues',
+        body: [
+          {
+            number: 8,
+            title: 'Part 1',
+            body: 'The first part.',
+            labels: [{ name: 'agent:go' }],
+            state: 'closed',
+            state_reason: 'completed',
+            repository: { full_name: 'acme/app' },
+          },
+          {
+            number: 9,
+            title: 'Part 2',
+            body: null,
+            labels: ['bug'],
+            state: 'open',
+            state_reason: null,
+          },
+          {
+            number: 10,
+            title: 'Part 3',
+            body: 'Dropped.',
+            labels: [],
+            state: 'closed',
+            state_reason: 'not_planned',
+          },
+        ],
+      },
+    ]);
+
+    expect(await host.listSubIssues({
+      repository: 'acme/app',
+      number: 7,
+    })).toEqual([
+      {
+        ref: {
+          repository: 'acme/app',
+          number: 8,
+        },
+        title: 'Part 1',
+        body: 'The first part.',
+        labels: ['agent:go'],
+        isOpen: false,
+        closedAs: 'completed',
+      },
+      {
+        ref: {
+          repository: 'acme/app',
+          number: 9,
+        },
+        title: 'Part 2',
+        body: '',
+        labels: ['bug'],
+        isOpen: true,
+        closedAs: undefined,
+      },
+      {
+        ref: {
+          repository: 'acme/app',
+          number: 10,
+        },
+        title: 'Part 3',
+        body: 'Dropped.',
+        labels: [],
+        isOpen: false,
+        closedAs: 'not-planned',
+      },
+    ]);
+  });
+
+  it('replaces the body of an issue, then closes it as completed', async () => {
+    const {
+      host,
+      replay,
+    } = hostWith([
+      {
+        method: 'PATCH',
+        path: '/repos/acme/app/issues/7',
+        body: { number: 7 },
+      },
+      {
+        method: 'PATCH',
+        path: '/repos/acme/app/issues/7',
+        body: { number: 7 },
+      },
+    ]);
+
+    const ref = {
+      repository: 'acme/app',
+      number: 7,
+    };
+
+    await host.updateIssueBody(
+      ref,
+      '- [x] #8',
+    );
+
+    await host.closeIssue(ref);
+
+    expect(replay.nth(0).body).toEqual({ body: '- [x] #8' });
+
+    expect(replay.nth(1).body).toEqual({
+      state: 'closed',
+      state_reason: 'completed',
+    });
+  });
+
+  it('opens an issue with its assignees, then links it by id as a sub-issue', async () => {
+    const {
+      host,
+      replay,
+    } = hostWith([
+      {
+        method: 'POST',
+        path: '/repos/acme/app/issues',
+        status: 201,
+        body: {
+          id: 9001,
+          number: 9,
+        },
+      },
+      {
+        method: 'GET',
+        path: '/repos/acme/app/issues/9',
+        body: {
+          id: 9001,
+          number: 9,
+        },
+      },
+      {
+        method: 'POST',
+        path: '/repos/acme/app/issues/7/sub_issues',
+        status: 201,
+        body: {},
+      },
+    ]);
+
+    const ref = await host.createIssue({
+      repository: 'acme/app',
+      title: 'Part 2',
+      body: 'Part of #7.',
+      assignees: ['octocat'],
+    });
+
+    expect(ref).toEqual({
+      repository: 'acme/app',
+      number: 9,
+    });
+
+    expect(replay.nth(0).body).toEqual({
+      title: 'Part 2',
+      body: 'Part of #7.',
+      assignees: ['octocat'],
+    });
+
+    await host.addSubIssue(
+      {
+        repository: 'acme/app',
+        number: 7,
+      },
+      ref,
+    );
+
+    expect(replay.nth(2).body).toEqual({ sub_issue_id: 9001 });
   });
 });

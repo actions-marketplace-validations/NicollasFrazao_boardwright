@@ -33,6 +33,7 @@ const PASSING: MergeFacts = {
   mergeability: 'mergeable',
   unresolvedThreads: 0,
   agentVerdict: 'approve',
+  verifyResult: undefined,
   changedLines: 120,
   changedPaths: ['src/feature.ts'],
   isAutoMergeEnabled: false,
@@ -157,6 +158,38 @@ describe('the merge stage', () => {
     });
 
     expect(audits(world)).toHaveLength(1);
+  });
+
+  it('takes no run slot with the policy, so a review still runs in the same tick', async () => {
+    const world = mergeWorld();
+
+    const report = await tick(
+      {
+        ...world.dependencies,
+        config: baseConfig({
+          stages: [
+            { id: 'review' },
+            { id: 'merge' },
+          ],
+        }),
+      },
+      { dryRun: true },
+    );
+
+    // One slot (the default): the merge check runs first and leaves it to the review.
+    expect(report.entries.map((entry) => [
+      entry.stage,
+      entry.action.kind,
+    ])).toEqual([
+      [
+        'merge',
+        'run',
+      ],
+      [
+        'review',
+        'run',
+      ],
+    ]);
   });
 
   it('judges a new head again after a push', async () => {

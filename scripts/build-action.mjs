@@ -10,6 +10,7 @@ import { join, resolve } from 'node:path';
 import { build } from 'esbuild';
 import { AGENT_SDK, pinnedAgentPackages } from './agent-packages.mjs';
 import { bundledPackages } from './bundled-packages.mjs';
+import { SANDBOX_RUNTIME } from './npm-package.mjs';
 import { versionOnlyManifest } from './version-only-manifest.mjs';
 
 const OUT = 'dist';
@@ -35,7 +36,9 @@ const { metafile } = await build({
   format: 'esm',
   // The runtime of `runs.using: node24`; the newest Node an Action can name.
   target: 'node24',
-  external: [AGENT_SDK],
+  // The sandbox runtime ships native helpers it finds next to its own files; the verify stage imports it
+  // at run time, from the npm package's dependencies. The Action does not install it (verify is local).
+  external: [AGENT_SDK, SANDBOX_RUNTIME],
   // The licenses go to one file, with every bundled package's full text (below).
   legalComments: 'none',
   metafile: true,

@@ -3,6 +3,7 @@ import { parseArgs } from 'node:util';
 import { RepositoryContextProvider } from '@boardwright/context';
 import {
   diagnose,
+  pipelineStatus,
   tick,
   type AgentProvider,
   type AppInstallationsPort,
@@ -14,6 +15,7 @@ import {
   type PipelineConfig,
   type RepoHostPort,
   type TickDependencies,
+  type ShellPort,
   type WorkspacePort,
 } from '@boardwright/core';
 import {
@@ -27,6 +29,10 @@ import {
   formatTick,
 } from './format.ts';
 import { runDaemon } from './daemon.ts';
+import {
+  listenMonitor,
+  monitorHandler,
+} from './monitor.ts';
 import { repositoryFiles } from './repository-files.ts';
 
 /** Exit codes: success, checks or runs that failed, and a command that could not run. */
@@ -101,6 +107,9 @@ interface GitHubAdapters {
 interface AgentAdapters {
   readonly workspaces: WorkspacePort;
   readonly agent: AgentProvider;
+
+  /** The verify stage's sandboxed shell. */
+  readonly shell: ShellPort;
 }
 
 const TOKEN_VARIABLES = [
@@ -113,6 +122,13 @@ const MS_PER_SECOND = 1000;
 const DEFAULT_INTERVAL_SECONDS = 60;
 const MIN_INTERVAL_SECONDS = 10;
 
+/** The monitoring screen's port when `--port` is not given. */
+const DEFAULT_MONITOR_PORT = 4317;
+const MAX_PORT = 65_535;
+
+/** How long the monitoring screen reuses a status read from GitHub. */
+const STATUS_CACHE_MS = 60_000;
+
 /** The longest wait between failing ticks: 15 minutes. */
 const MAX_BACKOFF_MS = 900_000;
 
@@ -124,6 +140,7 @@ Commands:
   once              Run one tick: claim the items that are due, run their stage, record the outcome.
   once --dry-run    Print what one tick would do. Changes nothing.
   run               Run ticks until SIGINT or SIGTERM: --interval <seconds> (default ${DEFAULT_INTERVAL_SECONDS}, at least ${MIN_INTERVAL_SECONDS}).
+  serve             Serve a read-only monitoring screen on http://127.0.0.1:${DEFAULT_MONITOR_PORT}/ until SIGINT or SIGTERM: --port <number>.
   init              Write a starter ${DEFAULT_CONFIG_PATH}: --owner <login> --project <number> --repository <owner/name>...
 
 Options:
@@ -160,6 +177,29 @@ function intervalFrom(value: unknown): number {
   }
 
   return seconds;
+}
+
+/**
+ * The monitoring screen's port from `--port`; 0 takes any free port.
+ *
+ * @throws {@link UsageError} when it is not a whole number from 0 to 65535.
+ */
+function portFrom(value: unknown): number {
+  if (value === undefined) {
+    return DEFAULT_MONITOR_PORT;
+  }
+
+  const port = Number(value);
+
+  if (
+    !Number.isInteger(port)
+    || port < 0
+    || port > MAX_PORT
+  ) {
+    throw new UsageError(`--port needs a whole number from 0 to ${MAX_PORT}.`);
+  }
+
+  return port;
 }
 
 /**
@@ -242,6 +282,7 @@ async function dispatch(
       },
       'dry-run': { type: 'boolean' },
       interval: { type: 'string' },
+      port: { type: 'string' },
       owner: { type: 'string' },
       project: { type: 'string' },
       repository: {
@@ -302,6 +343,14 @@ async function dispatch(
           intervalSeconds: intervalFrom(values.interval),
         },
       );
+    case 'serve':
+      return serve(
+        environment,
+        {
+          ...options,
+          port: portFrom(values.port),
+        },
+      );
     case 'init':
       return init(
         environment,
@@ -327,12 +376,14 @@ async function doctor(
     options.configPath,
   );
 
+  const token = tokenFrom(environment);
+
   const {
     board,
     repoHost,
   } = environment.connect(
     config,
-    tokenFrom(environment),
+    token,
   );
 
   const app = appCredentials(environment);
@@ -345,10 +396,17 @@ async function doctor(
     ...app === undefined ? {} : { app: environment.inspectApp(app) },
   });
 
-  const sandbox = await checkSandbox(
-    environment,
-    config,
-  );
+  const sandbox = [
+    ...await checkSandbox(
+      environment,
+      config,
+    ),
+    ...await checkVerifySandbox(
+      environment,
+      config,
+      token,
+    ),
+  ];
 
   const full: DoctorReport = {
     checks: [
@@ -405,6 +463,34 @@ async function checkSandbox(
       subject: 'agent sandbox',
       status: 'fail',
       detail: `${missing.join(' and ')} not found: agent sessions will refuse to start. Install bubblewrap and socat (sudo apt install bubblewrap socat), or set provider.sandbox.enabled: false.`,
+    },
+  ];
+}
+
+/** What the verify stage's sandbox lacks on this machine; nothing to check without a verify stage. */
+async function checkVerifySandbox(
+  environment: ProgramEnvironment,
+  config: PipelineConfig,
+  token: string,
+): Promise<DoctorCheck[]> {
+  if (!config.stages.some((stage) => stage.id === 'verify')) {
+    return [];
+  }
+
+  const missing = await environment.connectAgents(
+    config,
+    token,
+  ).shell.missingDependencies();
+
+  return [
+    missing.length === 0 ? {
+      subject: 'verify sandbox',
+      status: 'ok',
+      detail: 'The sandbox runtime and its tools are available.',
+    } : {
+      subject: 'verify sandbox',
+      status: 'fail',
+      detail: `The verify stage cannot run its commands: ${missing.join('; ')}.`,
     },
   ];
 }
@@ -469,7 +555,13 @@ async function run(
       intervalMs: options.intervalSeconds * MS_PER_SECOND,
       maxBackoffMs: MAX_BACKOFF_MS,
       signal: environment.shutdownSignal(),
-      tick: () => tick(dependencies),
+      tick: (pausedUntil) => tick(
+        dependencies,
+        {
+          dryRun: false,
+          ...pausedUntil === undefined ? {} : { pausedUntil },
+        },
+      ),
       sleep: (
         ms,
         signal,
@@ -484,6 +576,81 @@ async function run(
   }
 
   return EXIT.ok;
+}
+
+/**
+ * Serves the monitoring screen until SIGINT or SIGTERM: the page and the status, read from the board and the
+ * markers with the same token and trusted authors as the stages, never writing.
+ *
+ * @throws {@link UsageError} when the port cannot be bound.
+ */
+async function serve(
+  environment: ProgramEnvironment,
+  options: CommonOptions & { readonly port: number },
+): Promise<number> {
+  const config = await loadConfig(
+    environment,
+    options.configPath,
+  );
+
+  const {
+    board,
+    repoHost,
+  } = environment.connect(
+    config,
+    tokenFrom(environment),
+    appCredentials(environment),
+  );
+
+  const monitor = await listenMonitor(
+    options.port,
+    (host) => monitorHandler({
+      read: () => pipelineStatus({
+        config,
+        board,
+        repoHost,
+        clock: { now: () => new Date() },
+      }),
+      cacheMs: STATUS_CACHE_MS,
+      now: () => Date.now(),
+      allowedHosts: [
+        host,
+        host.replace(
+          /^[^:]+/u,
+          'localhost',
+        ),
+      ],
+    }),
+  ).catch((error: unknown) => {
+    const reason = error instanceof Error ? error.message : String(error);
+
+    throw new UsageError(`Cannot serve on port ${options.port}: ${reason}`);
+  });
+
+  environment.stdout(`Serving the monitoring screen at ${monitor.url} (read-only). Stop it with Ctrl+C.`);
+
+  await aborted(environment.shutdownSignal());
+  await monitor.close();
+
+  return EXIT.ok;
+}
+
+function aborted(signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+
+      return;
+    }
+
+    signal.addEventListener(
+      'abort',
+      () => {
+        resolve();
+      },
+      { once: true },
+    );
+  });
 }
 
 function tickDependencies(
@@ -610,10 +777,16 @@ function dryRunAdapters(): AgentAdapters {
       prepare: unavailable,
       changedPaths: unavailable,
       hasCommits: unavailable,
+      mergeBase: unavailable,
+      unresolvedConflicts: unavailable,
       push: unavailable,
       dispose: unavailable,
     },
     agent: { run: unavailable },
+    shell: {
+      run: unavailable,
+      missingDependencies: () => Promise.resolve([]),
+    },
   };
 }
 

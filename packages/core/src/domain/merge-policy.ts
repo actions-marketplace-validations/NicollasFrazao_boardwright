@@ -1,5 +1,6 @@
 import { posix } from 'node:path';
 import type { ReviewVerdict } from './review-marker.ts';
+import type { VerifyResult } from './verify-marker.ts';
 
 /** The state of the head commit's checks, as GitHub rolls them up. */
 export type ChecksState = 'passing' | 'failing' | 'pending' | 'none';
@@ -19,6 +20,9 @@ export interface MergeFacts {
 
   /** The pipeline's review verdict for the head commit; `undefined` when it has not reviewed this head. */
   readonly agentVerdict: ReviewVerdict | undefined;
+
+  /** The verify stage's result for the head commit; `undefined` when it has not verified this head. */
+  readonly verifyResult: VerifyResult | undefined;
   readonly changedLines: number;
   readonly changedPaths: readonly string[];
   readonly isAutoMergeEnabled: boolean;
@@ -27,6 +31,9 @@ export interface MergeFacts {
 /** The conditions a board owner sets for the pipeline to merge. */
 export interface MergePolicy {
   readonly requireAgentApproval: boolean;
+
+  /** Merges only a head the verify stage ran and passed. */
+  readonly requireVerify: boolean;
   readonly maxChangedLines: number;
   readonly deniedPaths: readonly string[];
 
@@ -169,6 +176,16 @@ function blockingFailures(
     ));
   }
 
+  if (
+    policy.requireVerify
+    && facts.verifyResult === 'failed'
+  ) {
+    failures.push(failure(
+      'verify-failed',
+      'The verify stage failed on the head commit.',
+    ));
+  }
+
   if (facts.changedLines > policy.maxChangedLines) {
     failures.push(failure(
       'too-large',
@@ -216,6 +233,16 @@ function waitingFailures(
     failures.push(failure(
       'review-missing',
       'The head commit has no review from the pipeline yet.',
+    ));
+  }
+
+  if (
+    policy.requireVerify
+    && facts.verifyResult === undefined
+  ) {
+    failures.push(failure(
+      'verify-missing',
+      'The verify stage has not run on the head commit yet.',
     ));
   }
 

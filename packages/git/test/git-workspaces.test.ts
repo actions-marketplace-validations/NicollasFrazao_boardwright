@@ -288,6 +288,182 @@ describe('GitWorkspaces', () => {
     )).toBe('export {};\n');
   });
 
+  it('merges the base cleanly with a merge commit, or leaves a conflict in progress and finds its markers', async () => {
+    const other = join(
+      root,
+      'other',
+    );
+
+    await git(
+      root,
+      'clone',
+      remote,
+      other,
+    );
+
+    const workspace = await workspaces.prepare(request);
+
+    for (const [
+      cwd,
+      text,
+    ] of [
+        [
+          workspace.path,
+          '# app, from the branch\n',
+        ],
+        [
+          other,
+          '# app, from master\n',
+        ],
+      ] as const) {
+      await writeFile(
+        join(
+          cwd,
+          'README.md',
+        ),
+        text,
+      );
+
+      await git(
+        cwd,
+        'commit',
+        '-am',
+        'docs: change the title',
+      );
+    }
+
+    await writeFile(
+      join(
+        other,
+        'NOTES.md',
+      ),
+      'notes\n',
+    );
+
+    await git(
+      other,
+      'add',
+      '.',
+    );
+
+    await git(
+      other,
+      'commit',
+      '-m',
+      'docs: add notes',
+    );
+
+    await git(
+      other,
+      'push',
+      'origin',
+      'master',
+    );
+
+    await git(
+      workspace.path,
+      'fetch',
+      'origin',
+    );
+
+    const conflicts = await workspaces.mergeBase(workspace);
+
+    expect(conflicts).toEqual(['README.md']);
+
+    expect(await workspaces.unresolvedConflicts(
+      workspace,
+      conflicts,
+    )).toEqual(['README.md']);
+
+    await writeFile(
+      join(
+        workspace.path,
+        'README.md',
+      ),
+      '# app, from both\n',
+    );
+
+    await git(
+      workspace.path,
+      'add',
+      'README.md',
+    );
+
+    expect(await workspaces.unresolvedConflicts(
+      workspace,
+      conflicts,
+    )).toEqual([]);
+
+    await git(
+      workspace.path,
+      'commit',
+      '--no-edit',
+    );
+
+    expect(await workspaces.unresolvedConflicts(
+      workspace,
+      [],
+    )).toEqual([]);
+
+    // The base is in: a second merge has nothing left and is clean.
+    expect(await workspaces.mergeBase(workspace)).toEqual([]);
+    expect(await workspaces.hasCommits(workspace)).toBe(true);
+  });
+
+  it('commits a clean merge of the base', async () => {
+    const other = join(
+      root,
+      'other',
+    );
+
+    await git(
+      root,
+      'clone',
+      remote,
+      other,
+    );
+
+    await writeFile(
+      join(
+        other,
+        'NOTES.md',
+      ),
+      'notes\n',
+    );
+
+    await git(
+      other,
+      'add',
+      '.',
+    );
+
+    await git(
+      other,
+      'commit',
+      '-m',
+      'docs: add notes',
+    );
+
+    await git(
+      other,
+      'push',
+      'origin',
+      'master',
+    );
+
+    const workspace = await workspaces.prepare(request);
+
+    expect(await workspaces.mergeBase(workspace)).toEqual([]);
+
+    expect(await readFile(
+      join(
+        workspace.path,
+        'NOTES.md',
+      ),
+      'utf8',
+    )).toBe('notes\n');
+  });
+
   it('never forces: a push onto a branch someone else moved on is rejected', async () => {
     const workspace = await workspaces.prepare(request);
 

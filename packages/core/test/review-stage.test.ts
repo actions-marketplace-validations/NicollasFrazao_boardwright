@@ -196,17 +196,62 @@ describe('the review stage', () => {
       },
     );
 
+    // Attempts count per head (#161): the new head starts over from attempt 1.
     expect((await tick(world.dependencies)).entries[0]?.action).toEqual({
       kind: 'run',
-      attempt: 2,
+      attempt: 1,
     });
 
     expect(events(world)).toEqual([
       'started#1',
       'succeeded#1',
-      'started#2',
-      'succeeded#2',
+      'started#1',
+      'succeeded#1',
     ]);
+
+    expect(world.repoHost.bodies(ISSUE).filter((body) => body.includes('boardwright:run')).map((body) => /head=(?<head>\w+) -->/u.exec(body)?.groups?.head)).toEqual([
+      'abc1234',
+      'abc1234',
+      'def5678',
+      'def5678',
+    ]);
+  });
+
+  it('reviews a new head after giving up on the last one, and gives up again only on the same head', async () => {
+    const world = reviewWorld({ guardRails: { maxAttempts: 1 } });
+
+    world.agent.result = {
+      ...world.agent.result,
+      review: undefined,
+      addressedThreadIds: [],
+      plan: undefined,
+    };
+
+    await tick(world.dependencies);
+    world.clock.advance(1000);
+    await tick(world.dependencies);
+    world.clock.advance(1000);
+
+    expect((await tick(world.dependencies)).entries[0]?.action).toEqual({
+      kind: 'skip',
+      reason: 'gave-up',
+    });
+
+    expect(world.repoHost.bodies(ISSUE).at(-1)).toContain('To let the pipeline try again, push a new commit to the pull request.');
+
+    world.repoHost.openPullRequests.set(
+      'acme/app:agent/issue-7',
+      {
+        number: 9,
+        url: 'https://github.com/acme/app/pull/9',
+        headSha: 'def5678',
+      },
+    );
+
+    expect((await tick(world.dependencies)).entries[0]?.action).toEqual({
+      kind: 'run',
+      attempt: 1,
+    });
   });
 
   it('skips an item without an open pull request from its branch', async () => {

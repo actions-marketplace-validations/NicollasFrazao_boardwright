@@ -1,0 +1,15 @@
+{
+  "name": "@boardwright/shell",
+  "version": "0.0.0",
+  "description": "The sandboxed shell of boardwright: runs the verify stage's commands without credentials, Docker or the open network.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@anthropic-ai/sandbox-runtime": "0.0.83",
+    "@boardwright/core": "0.0.0"
+  }
+}

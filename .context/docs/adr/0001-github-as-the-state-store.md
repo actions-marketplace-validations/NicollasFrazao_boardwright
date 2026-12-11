@@ -26,6 +26,9 @@ Option 1.
 ## Consequences
 
 - Every action of `tick()` must be idempotent and detect its own past effects on GitHub.
-- The marker format is a public contract between runner versions.
+- The marker format is a public contract between runner versions. Optional fields are added at the
+  end of the marker (`until=` in ADR 0008, `head=` for the review stage's attempts per head in #161),
+  so a runner older than a field does not match that marker and ignores it, as it ignores an unknown
+  event.
 - Reading state costs API calls; the runner polls with backoff and the Action scopes a tick to the
   item the event names.

@@ -1,17 +1,19 @@
 import type {
   AgentProvider,
-  StageConfig,
+  AgentStageConfig,
   AgentRequest,
   AgentResult,
   BoardDescription,
   BoardItem,
   BoardPort,
   Clock,
+  CommitStatus,
   ContextProvider,
   ContextSelector,
   Feedback,
   Issue,
   IssueComment,
+  IssueDraft,
   IssueRef,
   LabelActor,
   Logger,
@@ -24,7 +26,11 @@ import type {
   RepoHostPort,
   ReviewDraft,
   RunIdSource,
+  ShellPort,
+  ShellRequest,
+  ShellResult,
   StageContext,
+  SubIssue,
   TickDependencies,
   Workspace,
   WorkspacePort,
@@ -233,6 +239,12 @@ export class FakeRepoHost implements RepoHostPort {
   /** Reviews posted, in order. */
   readonly reviews: ReviewDraft[] = [];
 
+  /** Commit statuses set, in order. */
+  readonly commitStatuses: CommitStatus[] = [];
+
+  /** Why setting a commit status fails, as a repository without the permission answers; `undefined` sets it. */
+  commitStatusError: Error | undefined;
+
   /** Repositories that answer every request with an error. */
   readonly unreachable = new Set<string>();
 
@@ -247,6 +259,15 @@ export class FakeRepoHost implements RepoHostPort {
     number: number;
     createdAt: string;
   }[]>();
+
+  /** Sub-issues per parent, keyed like the issues; `createIssue` and `addSubIssue` fill it. */
+  readonly subIssues = new Map<string, SubIssue[]>();
+
+  /** Issues the pipeline opened, in order. */
+  readonly createdIssues: IssueDraft[] = [];
+
+  /** The number the next issue the pipeline opens gets. */
+  nextIssueNumber = 500;
 
   /** Called after each comment is stored; a test uses it to play a competing runner. */
   afterComment: ((ref: IssueRef, body: string) => void) | undefined;
@@ -344,6 +365,17 @@ export class FakeRepoHost implements RepoHostPort {
     return Promise.resolve();
   }
 
+  /** Records the status, or rejects with `commitStatusError`. */
+  setCommitStatus(status: CommitStatus): Promise<void> {
+    if (this.commitStatusError !== undefined) {
+      return Promise.reject(this.commitStatusError);
+    }
+
+    this.commitStatuses.push(status);
+
+    return Promise.resolve();
+  }
+
   /** Whether the test added the label to the repository. */
   hasLabel(
     repository: string,
@@ -380,11 +412,110 @@ export class FakeRepoHost implements RepoHostPort {
     ) => left.localeCompare(right)));
   }
 
+  /** The sub-issues stored for the issue, in order. */
+  listSubIssues(ref: IssueRef): Promise<SubIssue[]> {
+    return Promise.resolve([...(this.subIssues.get(keyOf(ref)) ?? [])]);
+  }
+
+  /** Records the draft and stores it as an open issue with the next number. */
+  createIssue(draft: IssueDraft): Promise<IssueRef> {
+    const ref = {
+      repository: draft.repository,
+      number: this.nextIssueNumber,
+    };
+
+    this.nextIssueNumber += 1;
+    this.createdIssues.push(draft);
+
+    this.issues.set(
+      keyOf(ref),
+      {
+        ref,
+        title: draft.title,
+        body: draft.body,
+        labels: [],
+        isOpen: true,
+        assignees: [...draft.assignees],
+      },
+    );
+
+    return Promise.resolve(ref);
+  }
+
+  /** Appends the stored issue to the parent's sub-issues; rejects when the child was never stored. */
+  addSubIssue(
+    parent: IssueRef,
+    child: IssueRef,
+  ): Promise<void> {
+    const issue = this.issues.get(keyOf(child));
+
+    if (issue === undefined) {
+      return Promise.reject(new Error(`No issue ${keyOf(child)}`));
+    }
+
+    this.subIssues.set(
+      keyOf(parent),
+      [
+        ...this.subIssues.get(keyOf(parent)) ?? [],
+        {
+          ref: child,
+          title: issue.title,
+          body: issue.body,
+          labels: issue.labels,
+          isOpen: issue.isOpen,
+          closedAs: undefined,
+        },
+      ],
+    );
+
+    return Promise.resolve();
+  }
+
+  /** Replaces the stored issue's body; rejects when there is none. */
+  updateIssueBody(
+    ref: IssueRef,
+    body: string,
+  ): Promise<void> {
+    return this.changeIssue(
+      ref,
+      { body },
+    );
+  }
+
+  /** Marks the stored issue closed; rejects when there is none. */
+  closeIssue(ref: IssueRef): Promise<void> {
+    return this.changeIssue(
+      ref,
+      { isOpen: false },
+    );
+  }
+
   /** The stored issue; rejects when there is none. */
   getIssue(ref: IssueRef): Promise<Issue> {
     const issue = this.issues.get(keyOf(ref));
 
     return issue === undefined ? Promise.reject(new Error(`No issue ${keyOf(ref)}`)) : Promise.resolve(issue);
+  }
+
+  private changeIssue(
+    ref: IssueRef,
+    change: Partial<Issue>,
+  ): Promise<void> {
+    const issue = this.issues.get(keyOf(ref));
+
+    if (issue === undefined) {
+      return Promise.reject(new Error(`No issue ${keyOf(ref)}`));
+    }
+
+    this.issues.set(
+      keyOf(ref),
+      {
+        ...issue,
+        ...change,
+      },
+    );
+
+    return Promise.resolve();
   }
 
   /** The stored labeller of the issue. */
@@ -484,11 +615,38 @@ export class FakeWorkspaces implements WorkspacePort {
   /** Whether the branch has commits; a test clears it to play an agent that forgot to commit. */
   committed = true;
 
+  /** The commit every worktree starts at; a test sets it to a pull request's head. */
+  startSha = 'start00';
+
   readonly prepared: Workspace[] = [];
 
   readonly pushed: Workspace[] = [];
 
   readonly disposed: Workspace[] = [];
+
+  /** The paths `mergeBase` leaves in conflict; a test sets them to play a conflicting base. */
+  conflicts: string[] = [];
+
+  /** The paths `unresolvedConflicts` reports; a test sets them to play an agent that left markers. */
+  leftover: string[] = [];
+
+  /** The worktrees the base was merged into. */
+  readonly merged: Workspace[] = [];
+
+  /** Records the merge and answers with the conflicts the test set. */
+  mergeBase(workspace: Workspace): Promise<string[]> {
+    this.merged.push(workspace);
+
+    return Promise.resolve([...this.conflicts]);
+  }
+
+  /** The asked paths that the test listed in `leftover`. */
+  unresolvedConflicts(
+    _workspace: Workspace,
+    paths: readonly string[],
+  ): Promise<string[]> {
+    return Promise.resolve(paths.filter((path) => this.leftover.includes(path)));
+  }
 
   /** The value the test set in `committed`. */
   hasCommits(): Promise<boolean> {
@@ -500,7 +658,7 @@ export class FakeWorkspaces implements WorkspacePort {
     const workspace = {
       ...request,
       path: `/work/worktrees/${request.branch}`,
-      startSha: 'start00',
+      startSha: this.startSha,
     };
 
     this.prepared.push(workspace);
@@ -525,6 +683,32 @@ export class FakeWorkspaces implements WorkspacePort {
     this.disposed.push(workspace);
 
     return Promise.resolve();
+  }
+}
+
+/** A shell that records each script and answers with the result the test set. */
+export class FakeShell implements ShellPort {
+  result: ShellResult = {
+    exitCode: 0,
+    output: 'All checks passed.',
+    isTimedOut: false,
+  };
+
+  /** What `missingDependencies` answers; a test fills it to play a machine without bubblewrap. */
+  missing: string[] = [];
+
+  readonly requests: ShellRequest[] = [];
+
+  /** Records the request and answers with a copy of `result`. */
+  run(request: ShellRequest): Promise<ShellResult> {
+    this.requests.push(request);
+
+    return Promise.resolve({ ...this.result });
+  }
+
+  /** The lines the test set in `missing`. */
+  missingDependencies(): Promise<string[]> {
+    return Promise.resolve([...this.missing]);
   }
 }
 
@@ -656,12 +840,13 @@ export const ISSUE: IssueRef = {
  *
  * @throws {@link Error} when the config has no stage, which fails the test.
  */
-export function firstStage(config: PipelineConfig): StageConfig {
+export function firstStage(config: PipelineConfig): AgentStageConfig {
   const [stage] = config.stages;
 
   if (
     stage === undefined
     || stage.id === 'merge'
+    || stage.id === 'verify'
   ) {
     throw new Error('The config has no agent stage first');
   }
@@ -693,6 +878,7 @@ export interface Scenario {
   readonly clock: FakeClock;
   readonly logger: MemoryLogger;
   readonly merger: FakeMerger;
+  readonly shell: FakeShell;
 }
 
 /** A scenario with one triggered issue in Ready; the config can be overridden. */
@@ -713,6 +899,7 @@ export function scenario(config: PipelineConfig = baseConfig()): Scenario {
   const context = new FakeContext();
   const logger = new MemoryLogger();
   const merger = new FakeMerger();
+  const shell = new FakeShell();
 
   repoHost.issues.set(
     keyOf(ISSUE),
@@ -731,6 +918,7 @@ export function scenario(config: PipelineConfig = baseConfig()): Scenario {
     {
       login: 'maintainer',
       permission: 'maintain',
+      labelledAt: new Date('2026-01-01T00:00:00Z'),
     },
   );
 
@@ -751,6 +939,7 @@ export function scenario(config: PipelineConfig = baseConfig()): Scenario {
       runIds: new SequentialRunIds(),
       logger,
       merger,
+      shell,
     },
     board,
     repoHost,
@@ -760,5 +949,6 @@ export function scenario(config: PipelineConfig = baseConfig()): Scenario {
     clock,
     logger,
     merger,
+    shell,
   };
 }
